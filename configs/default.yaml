@@ -1,0 +1,106 @@
+server:
+  host: 127.0.0.1               # uvicorn 启动参数；应用内不读取
+  port: 8000                    # uvicorn 启动参数；应用内不读取
+  max_upload_mb: 8192
+  disk_min_free_gb: 20
+
+storage:
+  data_dir: ./data
+  workspaces_dir: ./data/workspaces
+  upload_tmp_dir: ./data/tmp
+  logs_dir: ./data/logs
+  model_cache_dir: ./data/models
+
+ffmpeg:
+  bin: ffmpeg
+  ffprobe_bin: ffprobe
+
+model_profile: default
+
+profiles:
+  default:
+    enhance:
+      enabled: true
+      model: FRCRN_SE_16K
+    sr:
+      enabled: true
+      model: MossFormer2_SR_48K
+      input_sr: 16000
+      output_sr: 48000
+    asr:
+      device: cuda:0
+      model: paraformer-zh
+      vad_model: fsmn-vad
+      punc_model: ct-punc
+      spk_model: cam++
+      spk_mode: punc_segment
+      max_num_spks: 8
+      preset_spk_num: null
+      spk_chunk_size: 2048
+      spk_cluster_samples: 10
+      batch_size_s: 300
+      input_source: enhanced
+      low_confidence_threshold: 0.5
+  lightweight:
+    enhance:
+      enabled: false
+      model: FRCRN_SE_16K
+    sr:
+      enabled: false
+      model: MossFormer2_SR_48K
+      input_sr: 16000
+      output_sr: 48000
+    asr:
+      device: cpu
+      model: paraformer-zh
+      vad_model: fsmn-vad
+      punc_model: ct-punc
+      spk_model: cam++
+      spk_mode: punc_segment
+      max_num_spks: 8
+      preset_spk_num: null
+      spk_chunk_size: 2048
+      spk_cluster_samples: 10
+      batch_size_s: 120
+      input_source: original
+      low_confidence_threshold: 0.5
+
+pipeline:
+  chunk_ms: 30000
+  overlap_ms: 1000
+  dedupe_window_ms: 500
+  bridge_gap_ms: 800               # 相邻 ASR 句间隙 < 该值直接桥接（不单独成段）；>= 该值生成填充段
+  min_non_speech_ms: 100
+  max_segments: 5000
+  sentence_split_gap_ms: 1000     # FunASR 句内 token 间隔 >= 该值则拆分为多句（避免跨长静音）
+  boundary_refine_enabled: true
+  boundary_max_shift_ms: 350      # 共享边界向声学静音谷吸附的最大移动量
+  boundary_min_depth_db: 6.0      # 吸附所需的最小能量谷深
+  boundary_min_segment_ms: 120    # 吸附后相邻片段的最短时长
+
+loudness:
+  enabled: true
+  target_lufs: -16
+  min_gain_db: -12
+  max_gain_db: 18
+  peak_limit_db: -1.0
+  silence_lufs: -60
+  apply_to_non_speech: false
+
+encode:
+  format: mp3
+  codec: libmp3lame
+  lame_q: 4
+  sample_rate: 48000
+
+split:
+  source: enhanced                   # enhanced（降噪后 16k，默认）| original（原始 16k）；输出阶段逐片段升采样 48k
+  concurrency: 4                     # sr.enabled=true 时 GPU 串行=1；关闭升采样时生效
+
+reprocess:
+  max_segment_ms: 60000
+  max_expand_ms: 5000
+  context_pad_ms: 0
+
+queue:
+  max_pending_jobs: 64

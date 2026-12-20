@@ -124,9 +124,8 @@ interface Result {
   "stages": {
     "preprocess": {"done": true, "fingerprint": "sha256:...", "outputs": ["work/audio_original_16k.wav"]},
     "enhance": {"done": true, "fingerprint": "sha256:...", "outputs": ["work/audio_enhanced.wav"]},
-    "super_resolution": {"done": true, "outputs": ["work/audio_superres_48k.wav"]},
-    "asr": {"done": true, "outputs": ["work/asr_raw.json"]},
-    "split": {"done": true, "outputs": ["output/speakers/speaker_0/seg_0001.mp3"]}
+    "asr": {"done": true, "fingerprint": "sha256:...", "outputs": ["work/asr_raw.json"]},
+    "split": {"done": true, "fingerprint": "sha256:...", "outputs": ["output/speakers/speaker_0/seg_0001.mp3"]}
   }
 }
 ```

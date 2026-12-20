@@ -1,0 +1,306 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { exportTask, getResult, getTask } from '../api/tasks'
+import type { ResultData, TaskDetail } from '../types'
+import { errorMessage } from '../api/client'
+import { formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
+import SegmentRow from '../components/SegmentRow.vue'
+import SpeakerFilter from '../components/SpeakerFilter.vue'
+import ProgressBar from '../components/ProgressBar.vue'
+import { useAudioPlayer } from '../composables/useAudioPlayer'
+import { usePolling } from '../composables/usePolling'
+
+const route = useRoute()
+const router = useRouter()
+const taskId = computed(() => String(route.params.taskId || ''))
+
+const task = ref<TaskDetail | null>(null)
+const result = ref<ResultData | null>(null)
+const loadError = ref<string | null>(null)
+const resultError = ref<string | null>(null)
+const toast = ref<{ text: string; error?: boolean } | null>(null)
+const exporting = ref(false)
+const filterSpeaker = ref<string | null | undefined>(undefined)
+
+const { playingSegmentId, playError, pause } = useAudioPlayer()
+
+const speakerFilter = computed({
+  get: () => filterSpeaker.value,
+  set: (v) => {
+    filterSpeaker.value = v
+    const query = { ...route.query }
+    if (v === undefined) delete query.speaker
+    else if (v === null) query.speaker = 'UNKNOWN'
+    else query.speaker = v
+    void router.replace({ query })
+  },
+})
+
+function syncFilterFromQuery() {
+  const q = route.query.speaker
+  if (typeof q !== 'string' || !q) filterSpeaker.value = undefined
+  else if (q === 'UNKNOWN') filterSpeaker.value = null
+  else filterSpeaker.value = q
+}
+
+function showToast(text: string, error = false) {
+  toast.value = { text, error }
+  window.setTimeout(() => {
+    if (toast.value?.text === text) toast.value = null
+  }, 3200)
+}
+
+async function loadTask(): Promise<boolean> {
+  try {
+    task.value = await getTask(taskId.value)
+    loadError.value = null
+  } catch (err) {
+    loadError.value = errorMessage(err)
+    throw err
+  }
+  if (task.value.status === 'done' && !result.value) {
+    await loadResult()
+  }
+  if (task.value.status === 'failed') {
+    stopPolling()
+    return false
+  }
+  // keep polling while task is not terminal or any operation is active
+  const hasOps = (task.value.operations || []).some((o) => o.status === 'queued' || o.status === 'running')
+  return task.value.status === 'queued' || task.value.status === 'running' || hasOps
+}
+
+async function loadResult() {
+  try {
+    result.value = await getResult(taskId.value)
+    resultError.value = null
+  } catch (err) {
+    resultError.value = errorMessage(err)
+  }
+}
+
+const polling = usePolling(loadTask, 1000)
+function stopPolling() {
+  polling.stop()
+}
+
+const filteredSegments = computed(() => {
+  if (!result.value) return []
+  const segs = result.value.segments
+  const f = filterSpeaker.value
+  if (f === undefined) return segs
+  if (f === null) return segs.filter((s) => s.speaker_id === null)
+  if (f === 'LOW_CONF') return segs.filter((s) => s.kind === 'low_confidence')
+  return segs.filter((s) => s.speaker_id === f)
+})
+
+const filterLabel = computed(() => {
+  const f = filterSpeaker.value
+  if (f === undefined) return ''
+  if (f === null) return '未知 / 无语音'
+  if (f === 'LOW_CONF') return '低置信片段'
+  const spk = result.value?.speakers.find((s) => s.speaker_id === f)
+  return spk?.display_name || f
+})
+
+async function onExport() {
+  exporting.value = true
+  try {
+    const meta = await exportTask(taskId.value)
+    const a = document.createElement('a')
+    a.href = meta.download_url
+    a.download = meta.filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    showToast(`已导出 ${meta.segment_count} 条片段`)
+  } catch (err) {
+    showToast(`导出失败：${errorMessage(err)}`, true)
+  } finally {
+    exporting.value = false
+  }
+}
+
+function onSelectSpeaker(speakerId: string | null) {
+  speakerFilter.value = speakerId
+}
+
+function onEdit(segmentId: string) {
+  pause()
+  void router.push(`/tasks/${taskId.value}/segments/${segmentId}`)
+}
+
+onMounted(async () => {
+  syncFilterFromQuery()
+  try {
+    await loadTask()
+    if (task.value && (task.value.status === 'queued' || task.value.status === 'running' || (task.value.operations || []).some((o) => o.status === 'queued' || o.status === 'running'))) {
+      polling.start()
+    }
+  } catch {
+    // error shown
+  }
+})
+
+watch(
+  () => route.query.speaker,
+  () => syncFilterFromQuery(),
+)
+
+watch(
+  () => task.value?.status,
+  (s) => {
+    if (s === 'done' && !result.value) void loadResult()
+  },
+)
+
+// when polling completes, reload result one more time
+watch(
+  () => polling.paused.value,
+  (paused) => {
+    if (!paused) void loadTask()
+  },
+)
+
+onBeforeUnmount(() => {
+  pause()
+  stopPolling()
+})
+</script>
+
+<template>
+  <div class="page">
+    <header class="ws-header">
+      <div class="row">
+        <button @click="router.push('/')">← 返回</button>
+        <template v-if="task">
+          <h1 class="title">{{ task.filename }}</h1>
+          <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
+          <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
+        </template>
+      </div>
+      <div v-if="task && task.status === 'done'" class="row toolbar">
+        <SpeakerFilter v-if="result" v-model="speakerFilter" :speakers="result.speakers" />
+        <button class="primary" :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
+      </div>
+    </header>
+
+    <div v-if="loadError" class="card error-banner">
+      加载任务失败：{{ loadError }} <button @click="loadTask()">重试</button>
+    </div>
+
+    <template v-if="task">
+      <section v-if="task.status === 'queued' || task.status === 'running'" class="card running-card">
+        <div class="row">
+          <strong>处理中</strong>
+          <span class="muted">{{ stageLabel(task.stage) }}</span>
+        </div>
+        <ProgressBar :percent="task.overall_percent" :status="task.status" :label="`${task.overall_percent.toFixed(0)}% ${task.message || ''}`" />
+        <div v-if="polling.paused.value" class="muted">
+          连接中断，<button class="link" @click="polling.start()">重试</button>
+        </div>
+      </section>
+
+      <section v-else-if="task.status === 'failed' || task.status === 'interrupted'" class="card error-banner">
+        <template v-if="task.status === 'interrupted'">任务因服务重启而中断。</template>
+        <template v-else>处理失败（{{ stageLabel(task.error?.stage) }}）：{{ task.error?.message }}</template>
+        <button class="primary" @click="router.push('/')">返回列表重试</button>
+      </section>
+
+      <section v-else-if="task.status === 'done'" class="card list-card">
+        <div v-if="resultError" class="error-banner">
+          加载结果失败：{{ resultError }} <button @click="loadResult()">重试</button>
+        </div>
+        <div v-else-if="!result" class="muted">加载片段列表中…</div>
+        <template v-else>
+          <div class="list-meta muted">
+            <span v-if="filterLabel">筛选：{{ filterLabel }} · 当前显示 {{ filteredSegments.length }} / 总 {{ result.segments.length }} 条</span>
+            <span v-else>共 {{ result.segments.length }} 条片段（按时间顺序连续覆盖 0 ~ {{ formatDurationMs(result.audio_duration_ms) }}）</span>
+          </div>
+          <div v-if="playError" class="play-error">⚠ {{ playError }}</div>
+          <div class="segment-list">
+            <SegmentRow
+              v-for="seg in filteredSegments"
+              :key="seg.segment_id"
+              :task-id="taskId"
+              :segment="seg"
+              :speakers="result.speakers"
+              :playing="playingSegmentId === seg.segment_id"
+              @select-speaker="onSelectSpeaker"
+              @edit="onEdit"
+            />
+            <div v-if="!filteredSegments.length" class="muted empty">该筛选条件下没有片段</div>
+          </div>
+        </template>
+      </section>
+    </template>
+
+    <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.text }}</div>
+  </div>
+</template>
+
+<style scoped>
+.ws-header {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.title {
+  margin: 0;
+  font-size: 20px;
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toolbar {
+  flex-wrap: wrap;
+}
+.running-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.list-card {
+  padding: 0;
+  overflow: hidden;
+}
+.list-meta {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  background: #fafafa;
+}
+.play-error {
+  padding: 8px 14px;
+  color: #b45309;
+  background: #fef3c7;
+  font-size: 13px;
+}
+.segment-list {
+  display: flex;
+  flex-direction: column;
+}
+.empty {
+  padding: 20px;
+  text-align: center;
+}
+.error-banner {
+  color: #b91c1c;
+  background: #fee2e2;
+  padding: 12px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+button.link {
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  padding: 0 2px;
+}
+</style>

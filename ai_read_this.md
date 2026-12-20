@@ -7,7 +7,7 @@
 AIVlogVoice 是一个本地部署、单用户（无需登录）的 Vlog 音频处理 Web 工具：
 
 - 上传音频（可达 2 小时以上），每条音频自动生成一个独立工作区，原始文件与过程文件均存于后端文件夹
-- 自动执行：降噪/人声增强（ClearerVoice）→ 频谱超分（16k→48k）→ ASR（FunASR：VAD + Paraformer + CT-Punc + CAM++ 匿名说话人聚类，句子级时间轴）→ 时间轴连续化（补齐无语音/低置信片段）→ 片段切分 + 每片段响度归一 + MP3 编码（DVD 质量，分说话人目录）
+- 自动执行：降噪/人声增强（ClearerVoice，16k）→ ASR（FunASR：VAD + Paraformer + CT-Punc + CAM++ 匿名说话人聚类，句子级时间轴，16k）→ 时间轴连续化（句内大静音拆分、补齐无语音/低置信片段、边界声学吸附）→ 片段切分 + 逐片段升采样（16k→48k，MossFormer2_SR_48K）+ 响度归一 + MP3 编码（DVD 质量，48k，分说话人目录）
 - 前端纵向展示全部片段（时间顺序，含低置信/疑似无人声片段），可按说话人筛选；行内包含播放按钮、时间轴点、说话人 ID、ASR 文本
 - 片段可手动编辑说话人 ID 与 ASR 文本；可切取降噪前的原始片段单独重跑降噪+ASR（独立编辑页面），保存回写存储
 - 全部检查完可导出 JSON（说话人 ID、ASR 文本、片段音频文件名）
@@ -35,48 +35,53 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 | 1 | “超分”语义 | 响度归一 + 频谱超分**都要** |
 | 2 | 导出格式 | JSON |
 | 3 | MP3 编码 | DVD 质量：`libmp3lame -q:a 4`，48 kHz |
-| 4 | 编辑重处理 | **只处理片段**：从降噪前原始音频切出该片段重新降噪（+超分）+ASR；不检查说话人，沿用原 `speaker_id`，用户可手动纠正 |
+| 4 | 编辑重处理 | **只处理片段**：从降噪前原始音频切出该片段，**仅对说话人片段降噪**后做 ASR；不检查说话人，沿用原 `speaker_id`，用户可手动纠正；升采样在编码阶段 |
 | 5 | 前端形态 | 纵向列表，无横向时间轴轨道 |
 | 6 | 增强/超分模型 | 可配置（`configs/default.yaml` 的 profiles） |
 | 7 | 队列/存储 | 内存队列 + 每任务文件工作区，可接受；重启后未完成任务标 `interrupted` 可重试 |
 
 ## 4. 当前状态
 
-**仅有需求与设计文档，尚未编写任何代码。** 设计文档已齐（`docs/design/00`~`05`），本机环境已核实：
+**第一版已实现（后端 + 前端 + 测试 + 真实模型 GPU 端到端验证通过）。**
 
-- Python 3.12.13（`.venv` 存在，但尚未安装依赖，`pyproject.toml` 的 `dependencies` 为空）
-- ffmpeg / ffprobe 8.1.1 在 PATH 可用
-- GPU：NVIDIA GeForce RTX 4060 Laptop GPU，8188 MiB（8GB 显存，需注意模型按阶段加载/释放）
+- 依赖已装入 `.venv`：`torch==2.11.0+cu128`、`torchaudio==2.11.0+cu128`、`torchvision==0.26.0+cu128`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi`/`uvicorn`/`pydantic` 等（见 `pyproject.toml`，版本依据参考仓库 `ClearerVoice-Studio` 与 `FunASR` 的依赖声明）。
+- 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（本地克隆，已加入 `.gitignore`）。
+- 模型缓存：`data/models/clearvoice/checkpoints/{FRCRN_SE_16K,MossFormer2_SR_48K}`、`data/models/modelscope/models/`（paraformer-zh/fsmn-vad/ct-punc/cam++）；`huggingface.co` 直连不可达时用 `HF_ENDPOINT=https://hf-mirror.com`。
+- 测试：`tests/` 共 45 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过。
+- 真实模型端到端已实测：上传 → 预处理 → FRCRN_SE_16K 增强（16k）→ FunASR（paraformer-zh+fsmn-vad+ct-punc+cam++ 聚类，16k）→ 连续化/拆句/边界吸附 → 逐片段 MossFormer2_SR_48K 升采样（16k→48k）+ 响度归一 + MP3 编码分说话人目录 → `result.json`；片段重处理与导出 JSON 也已在 GPU 服务上跑通。
+- 前端 `frontend/`（Vue 3 + Vite + TypeScript）已实现三条路由（上传/任务列表、工作区片段列表、片段编辑页），`npm run build` 通过并被 FastAPI 静态托管；已用浏览器实测上传、列表、播放、筛选、编辑保存、重处理、导出下载。
+- 环境：Python 3.12.13、ffmpeg/ffprobe 8.1.1、Node v24.16、RTX 4060 Laptop 8GB（CUDA 可用）。
 
 ### 设计文档索引
 
 | 文件 | 内容 |
 |---|---|
 | `docs/design/00-overview.md` | 目标与边界、需求→模块映射、总架构、模块清单、数据流、设计原则 |
-| `docs/design/01-audio-pipeline.md` | 8 阶段管线：预处理、分段偏移合并、增强、频谱超分、响度归一、ASR 归一化、连续时间轴、切分/MP3、片段重处理、资源预估 |
+| `docs/design/01-audio-pipeline.md` | 管线：预处理、分段偏移合并、增强、ASR 归一化、连续时间轴、输出阶段逐片段升采样(16k→48k)、响度归一、切分/MP3、片段重处理、资源预估 |
 | `docs/design/02-backend-framework.md` | FastAPI 模块、`configs/default.yaml` 全量配置、工作区目录与原子写、任务队列状态机、进度、API 契约、编辑/重处理事务、安全校验、测试钩子 |
 | `docs/design/03-frontend.md` | 三条路由、上传页、工作区纵向片段列表、说话人筛选、独立编辑页、组件清单、错误处理、需求逐条对照 |
 | `docs/design/04-data-model-and-export.md` | 数据模型（Segment/Speaker/Result）、连续性不变量、`result.json`/`task.json`/`progress.json`/`operations`/`manifest`、导出 JSON 契约 |
 | `docs/design/05-deployment-and-testing.md` | 环境依赖、演示安全、启动方式、单元测试矩阵、真实模型验证计划、验收对照表、风险缓解 |
 
-### 计划中的目录结构（尚未创建）
+### 实际目录结构
 
 ```
 AIVlogVoice/
 ├── backend/
-│   ├── main.py                  ← FastAPI 入口（启动 worker、注册路由、静态托管）
-│   ├── config.py                ← YAML + 环境变量配置加载
-│   ├── api/                     ← tasks.py / segments.py / operations.py
+│   ├── main.py                  ← FastAPI 入口（启动 worker、注册路由、静态托管 SPA）
+│   ├── config.py                ← YAML + 环境变量配置加载、模型缓存环境
+│   ├── api/                     ← tasks.py / segments.py / operations.py / speakers.py / deps.py
 │   ├── services/                ← workspace.py / task_queue.py / progress.py / export.py / cleanup.py
-│   ├── pipeline/                ← preprocess / models / enhance / super_resolution / asr /
-│   │                              contiguity / loudness / splitter / reprocess / offsets / main_runner
+│   ├── pipeline/                ← preprocess.py / models.py / enhance.py / super_resolution.py / asr.py /
+│   │                              contiguity.py / loudness.py / splitter.py / reprocess.py / offsets.py /
+│   │                              main_runner.py / speaker_cluster.py / ffmpeg_utils.py / errors.py
 │   ├── processor/worker.py      ← job 分发（MainJob / SegmentReprocessJob）
-│   └── models/schemas.py        ← Pydantic 请求/响应与内部模型
-├── frontend/                    ← Vue 3 + Vite + TypeScript SPA
+│   └── models/schemas.py        ← Pydantic 模型
+├── frontend/                    ← Vue 3 + Vite + TypeScript SPA（dist/ 由 npm run build 生成）
 ├── configs/default.yaml         ← 默认配置（模型 profile、阈值、编码参数）
-├── configs/                     ← 可扩展 profile 配置
-├── data/                        ← 运行期数据（workspaces/tmp/logs），不入库
-├── tests/                       ← pytest 单元/接口测试 + fakes（AIVLOG_FAKE_MODELS=1）
+├── data/                        ← 运行期数据（workspaces/tmp/logs/models），不入库
+├── tests/                       ← pytest 单元/接口测试（conftest 使用假模型）
+├── 参考仓库代码/                 ← 参考仓库克隆（不入库）
 ├── docs/                        ← requirements/ design/ discussion/
 ├── ai_read_this.md
 └── pyproject.toml
@@ -120,7 +125,7 @@ AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 800
 - 配置文件只提供模板（如 `.env.example`），真实 `.env` 不入库、不读取；模型缓存路径等本机路径写入本地环境变量。
 - 日志调试：支持 `AIVLOG_LOG_LEVEL=DEBUG` 输出分块/模型阶段细节，默认 INFO；worker 日志带 `task_id`/`op_id`、阶段名便于排查（见 `02-backend-framework.md` §9）。
 
-环境变量：`AIVLOG_CONFIG`（配置文件路径，默认 `configs/default.yaml`）、`AIVLOG_DATA_DIR`（数据根目录）、`AIVLOG_FAKE_MODELS=1`（假模型，用于测试/联调）、`AIVLOG_LOG_LEVEL`。
+环境变量：`AIVLOG_CONFIG`（配置文件路径，默认 `configs/default.yaml`）、`AIVLOG_DATA_DIR`（数据根目录）、`AIVLOG_FAKE_MODELS=1`（假模型，用于测试/联调）、`AIVLOG_LOG_LEVEL`；模型缓存由 `storage.model_cache_dir` 推导 `MODELSCOPE_CACHE` / `HF_HOME` / `HF_HUB_CACHE`（详见 `05-deployment-and-testing.md` §1.1）。
 
 ## 7. 编码注意事项
 

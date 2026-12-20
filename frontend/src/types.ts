@@ -1,0 +1,135 @@
+// API types matching docs/design/04 (snake_case JSON contract)
+
+export type SegmentKind = 'speech' | 'low_confidence' | 'non_speech'
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted'
+export type OperationStatus = 'queued' | 'running' | 'done' | 'failed'
+
+export interface Segment {
+  segment_id: string
+  start_ms: number
+  end_ms: number
+  speaker_id: string | null
+  text: string
+  kind: SegmentKind
+  confidence: number | null
+  gain_db: number
+  measured_lufs: number | null
+  audio_file: string
+  audio_url?: string
+  file_rev: number
+  edited: boolean
+  reprocessed: boolean
+  updated_at: number
+  edited_at?: number | null
+  reprocessed_at?: number | null
+  speakers?: Speaker[]
+}
+
+export interface Speaker {
+  speaker_id: string
+  display_name: string
+  folder: string
+  segment_count: number
+}
+
+export interface PipelineConfigSnapshot {
+  enhance: { enabled: boolean; model: string | null }
+  sr: { enabled: boolean; model: string | null; output_sr: number | null }
+  asr: { model: string; device: string; input_source: string; spk_mode: string }
+  loudness: { enabled: boolean; target_lufs: number; max_gain_db: number; peak_limit_db: number }
+  encode: { codec: string; lame_q: number; sample_rate: number }
+}
+
+export interface ResultData {
+  schema_version: number
+  task_id: string
+  source_file: string
+  audio_duration_ms: number
+  source_sample_rate: number | null
+  source_channels: number | null
+  pipeline_config: PipelineConfigSnapshot
+  speakers: Speaker[]
+  segments: Segment[]
+  timeline_notes: string[]
+  generated_at: number
+  updated_at: number
+}
+
+export interface OperationRef {
+  op_id: string
+  segment_id: string
+  status: OperationStatus
+  stage: string | null
+  progress?: number
+  error?: ApiErrorBody | null
+}
+
+export interface TaskSummary {
+  task_id: string
+  filename: string
+  duration_ms: number | null
+  status: TaskStatus
+  stage: string | null
+  overall_percent: number
+  message?: string
+  error?: ApiErrorBody | null
+  created_at: number
+  updated_at: number
+}
+
+export interface TaskDetail extends TaskSummary {
+  operations: OperationRef[]
+}
+
+export interface Operation {
+  op_id: string
+  task_id: string
+  segment_id: string
+  status: OperationStatus
+  stage: string | null
+  progress: number
+  start_ms?: number
+  end_ms?: number
+  error?: ApiErrorBody | null
+  result?: {
+    text?: string
+    kind?: SegmentKind
+    confidence?: number | null
+    gain_db?: number
+    start_ms?: number
+    end_ms?: number
+  } | null
+  created_at: number
+  updated_at: number
+}
+
+export interface ApiErrorBody {
+  code: string
+  message: string
+  detail?: unknown
+  /** stage name when reported by pipeline progress (progress.json error shape) */
+  stage?: string | null
+  time?: number
+}
+
+export interface ExportMeta {
+  filename: string
+  download_url: string
+  segment_count: number
+  exported_at: string
+}
+
+export interface PublicConfig {
+  model_profile: string
+  profiles: string[]
+  profile: {
+    enhance: { enabled: boolean; model: string | null }
+    sr: { enabled: boolean; model: string | null; output_sr: number | null }
+    asr: { device: string; model: string; vad_model?: string; punc_model?: string; spk_model?: string; spk_mode?: string; input_source: string; low_confidence_threshold: number }
+  }
+  pipeline: Record<string, unknown>
+  loudness: Record<string, unknown>
+  encode: Record<string, unknown>
+  reprocess: Record<string, unknown>
+  limits: { max_upload_mb: number }
+}

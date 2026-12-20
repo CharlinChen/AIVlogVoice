@@ -23,6 +23,12 @@ storage:
   data_dir: ./data
   workspaces_dir: ./data/workspaces
   upload_tmp_dir: ./data/tmp
+  logs_dir: ./data/logs
+  model_cache_dir: ./data/models   # ClearerVoice / ModelScope / HuggingFace 模型缓存根目录
+
+ffmpeg:
+  bin: ffmpeg                     # 可配置为绝对路径
+  ffprobe_bin: ffprobe
 
 model_profile: default         # 可引用 profiles 段中的一份配置
 
@@ -45,19 +51,21 @@ profiles:
       spk_mode: punc_segment
       max_num_spks: 8
       preset_spk_num: null
+      spk_chunk_size: 2048      # 长音频说话人聚类分段大小（见 01 §7.1）
+      spk_cluster_samples: 10   # 每段每说话人抽样数（二次聚类建立对应关系）
       batch_size_s: 300
       input_source: enhanced     # enhanced | original
       low_confidence_threshold: 0.5
   lightweight:                   # 示例 profile：无 GPU 时用
     enhance: {enabled: false, model: FRCRN_SE_16K}
     sr: {enabled: false, model: MossFormer2_SR_48K, input_sr: 16000, output_sr: 48000}
-    asr: {device: cpu, model: paraformer-zh, vad_model: fsmn-vad, punc_model: ct-punc, spk_model: cam++, spk_mode: punc_segment, max_num_spks: 8, batch_size_s: 120, input_source: original, low_confidence_threshold: 0.5}
+    asr: {device: cpu, model: paraformer-zh, vad_model: fsmn-vad, punc_model: ct-punc, spk_model: cam++, spk_mode: punc_segment, max_num_spks: 8, spk_chunk_size: 2048, spk_cluster_samples: 10, batch_size_s: 120, input_source: original, low_confidence_threshold: 0.5}
 
 pipeline:
   chunk_ms: 30000
   overlap_ms: 1000
   dedupe_window_ms: 500
-  bridge_gap_ms: 300
+  bridge_gap_ms: 800
   min_non_speech_ms: 100
   max_segments: 5000
 
@@ -76,6 +84,10 @@ encode:
   lame_q: 4
   sample_rate: 48000
 
+split:
+  source: superres                # superres | enhanced；切分源选择起点（不可用时依次回退）
+  concurrency: 4                  # 片段切分/编码 ffmpeg 并发进程数
+
 reprocess:
   max_segment_ms: 60000
   max_expand_ms: 5000
@@ -84,6 +96,10 @@ reprocess:
 queue:
   max_pending_jobs: 64
 ```
+
+### 2.1 模型缓存与镜像环境
+
+`config.py` 的 `setup_model_env(cfg)` 在模型加载前把缓存环境变量指向 `storage.model_cache_dir` 下的子目录：`MODELSCOPE_CACHE`（FunASR 模型，默认 `<model_cache_dir>/modelscope`）与 `HF_HOME` / `HF_HUB_CACHE`（ClearerVoice checkpoint，默认 `<model_cache_dir>/huggingface`），已存在的外部环境变量优先。ClearerVoice 的 `checkpoint_dir` 解析规则为工作目录 `checkpoints/<model_name>`，加载模型时代码在 `model_cache_dir/clearvoice` 下工作并将 `clearvoice/checkpoints/<model_name>` 作为目标目录；HuggingFace 不可直连时由 `HF_ENDPOINT`（如 `https://hf-mirror.com`）指向镜像。
 
 配置加载：`config.py` 读取 YAML，支持环境变量覆盖（`AIVLOG_<SECTION>__<KEY>`），启动时校验必需字段；`GET /api/config` 可暴露非敏感视图给前端（模型 profile、阈值等）。
 
@@ -97,10 +113,8 @@ data/workspaces/<task_id>/
   original/<source_name>    # 原始上传文件（只读）
   work/
     audio_original_16k.wav
-    audio_original_48k.wav        # 可选
-    audio_enhanced.wav
-    audio_superres_48k.wav        # 可选
-    pcm_reencode_16k.wav          # 48k 产物给 ASR 用时的 16k 副本（如需）
+    audio_original_48k.wav        # 可选（增强模型为 48K 型号时）
+    audio_enhanced.wav            # 增强后 16k（默认模型）；ASR 与切分源
     raw_segments/<seg>_orig.wav   # 重处理切出的原始片段
     manifest.json                 # 各阶段产物状态 + 参数指纹
   output/
@@ -187,13 +201,14 @@ queued ──▶ running ──▶ done
 |---|---|
 | preprocess | 5 |
 | enhance | 30 |
-| super_resolution | 10 |
-| asr | 30 |
+| asr | 38 |
 | normalize+contiguity | 2 |
-| split | 20 |
+| split | 22 |
 | finalize | 3 |
 
-- 阶段内进度：长阶段按分块已处理时长/总时长（enhance/sr）或 FunASR 回调/分块（asr）或已完成片段数/总片段数（split）估算；没有细粒度进度时用阶段开始即 0.1、结束 1.0，或按块粒度推进。
+图例：`super_resolution` 已不是主流程阶段（升采样在 `split` 阶段逐片段执行，进度包含在 split 的 22 里）。`split` 的进度按已完成片段数/总片段数推进（每片段含升采样 + 响度归一 + MP3 编码）。
+
+- 阶段内进度：长阶段按分块已处理时长/总时长（enhance）或 FunASR 回调/分块（asr）或已完成片段数/总片段数（split）估算；没有细粒度进度时用阶段开始即 0.1、结束 1.0，或按块粒度推进。
 - 写入节流：内存计算，最多每 0.5s 落盘一次 `progress.json`；HTTP `GET /api/tasks/{id}` 优先读内存 progress（worker 更新共享 dict）避免频繁读盘。
 - 前端展示为进度条 `overall_percent` + 阶段文字。
 
@@ -245,7 +260,8 @@ def run_main(job, ctx):
 | POST | `/api/tasks/{task_id}/retry` | – | 202 `{status:"queued"}` | failed/interrupted 可重试 |
 | GET | `/api/tasks/{task_id}/result` | `?include_audio_urls=true` | Result（见 04 §3） | 前端加载片段列表 |
 | GET | `/api/tasks/{task_id}/segments/{segment_id}/audio` | Range 可选 | `audio/mpeg` 流 | 播放片段 |
-| PATCH | `/api/tasks/{task_id}/segments/{segment_id}` | `{text?, speaker_id?}` | 更新后的 Segment + speakers | 编辑保存 |
+| PATCH | `/api/tasks/{task_id}/segments/{segment_id}` | `{text?, speaker_id?}` | 更新后的 Segment（含 `speakers`、`audio_url`） | 编辑保存 |
+| GET | `/api/tasks/{task_id}/segments/{segment_id}` | – | 单个 Segment（含 `speakers`、`audio_url`） | 编辑页回填/刷新 |
 | POST | `/api/tasks/{task_id}/segments/{segment_id}/reprocess` | `{start_ms?, end_ms?, text?, speaker_id?}` | 202 `{op_id}` | 原始片段重处理（高优先级入队） |
 | GET | `/api/operations/{op_id}` | – | `{op_id, task_id, segment_id, status, stage, progress, error}` | 编辑页轮询 |
 | GET | `/api/tasks/{task_id}/speakers` | – | `[{speaker_id, display_name, count}]` | 说话人筛选/编辑下拉 |
@@ -277,9 +293,12 @@ TaskDetail:
 
 ### 6.1 语义细节
 
+- `POST /api/tasks` 上传成功返回 `201 {task_id, status:"queued", filename}`；上传大小超限返回 413，磁盘空间不足返回 507，队列满返回 503，空文件返回 400。
+- `DELETE /api/tasks/{task_id}` 仅允许非 queued/running 且无运行中 operation 的任务，否则 409。
+- `GET /api/operations/{op_id}` 返回 `{op_id, task_id, segment_id, status, stage, progress, start_ms, end_ms, error, result, created_at, updated_at}`；`result` 含重处理后的 `text/kind/confidence/gain_db/start_ms/end_ms`。
 - `PATCH` 请求字段可选；`speaker_id` 允许 `null` 或字符串；若传入不存在的 speaker，服务端自动创建到 `speakers` 列表（`speaker_N` 编号或用户自定义名）。改动文本/说话人不会改变 `start_ms/end_ms`。
 - `POST reprocess`：`start_ms/end_ms` 省略时取片段当前值；若存在同片段运行中的操作返回 409；服务端入队后立即返回 `op_id`。
-- `GET result` 返回时为每段附加 `audio_url`（`/api/tasks/{id}/segments/{seg}/audio?v=<edited_ts 或文件 mtime>`）避免浏览器缓存旧 mp3；播放通过该 URL。
+- `GET result` 返回时为每段附加 `audio_url`（`/api/tasks/{id}/segments/{seg}/audio?v=<file_rev>`）避免浏览器缓存旧 mp3；播放通过该 URL。`include_audio_urls=false` 时不附加。
 - 导出为同步操作（数据已齐），写入 `exports/` 后返回下载地址；同名文件覆盖（文件名带分钟级时间戳）。
 
 ## 7. 片段编辑/重处理的服务端事务

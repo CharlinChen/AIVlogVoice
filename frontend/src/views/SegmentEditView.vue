@@ -1,0 +1,429 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { getOperation, getPublicConfig, getSegment, getTask, listSpeakers, patchSegment, reprocessSegment } from '../api/tasks'
+import type { Operation, PublicConfig, Segment, Speaker, TaskDetail } from '../types'
+import { ApiError, errorMessage } from '../api/client'
+import { formatDurationMs, SPEAKER_ID_RE, speakerDisplay, STATUS_LABEL } from '../utils/format'
+import { useAudioPlayer } from '../composables/useAudioPlayer'
+import ProgressBar from '../components/ProgressBar.vue'
+
+const route = useRoute()
+const router = useRouter()
+const taskId = computed(() => String(route.params.taskId || ''))
+const segmentId = computed(() => String(route.params.segmentId || ''))
+
+const task = ref<TaskDetail | null>(null)
+const segment = ref<Segment | null>(null)
+const speakers = ref<Speaker[]>([])
+const config = ref<PublicConfig | null>(null)
+const loadError = ref<string | null>(null)
+const toast = ref<{ text: string; error?: boolean } | null>(null)
+
+const maxSegmentMs = computed(() => Number(config.value?.reprocess?.max_segment_ms ?? 60000))
+const maxExpandMs = computed(() => Number(config.value?.reprocess?.max_expand_ms ?? 5000))
+
+const text = ref('')
+const speakerChoice = ref<string>('__NONE__')
+const customSpeaker = ref('')
+
+const startMs = ref<number>(0)
+const endMs = ref<number>(0)
+
+const saving = ref(false)
+const op = ref<Operation | null>(null)
+const reprocessing = ref(false)
+const opError = ref<string | null>(null)
+let pollTimer: number | null = null
+
+const { playingSegmentId, playError, play, pause } = useAudioPlayer()
+
+const audioUrl = computed(() => {
+  if (!segment.value) return ''
+  return `/api/tasks/${taskId.value}/segments/${segment.value.segment_id}/audio?v=${segment.value.file_rev}`
+})
+
+const totalDuration = computed(() => task.value?.duration_ms || 0)
+const dirty = computed(() => {
+  if (!segment.value) return false
+  return text.value !== (segment.value.text || '') || speakerChoice.value !== currentSpeakerValue()
+})
+
+const busy = computed(() => saving.value || reprocessing.value)
+
+function currentSpeakerValue(): string {
+  if (!segment.value) return '__NONE__'
+  return segment.value.speaker_id === null ? '__NONE__' : segment.value.speaker_id
+}
+
+function showToast(msg: string, error = false) {
+  toast.value = { text: msg, error }
+  window.setTimeout(() => {
+    if (toast.value?.text === msg) toast.value = null
+  }, 3200)
+}
+
+function fillForm(seg: Segment) {
+  text.value = seg.text || ''
+  speakerChoice.value = seg.speaker_id === null ? '__NONE__' : seg.speaker_id
+  customSpeaker.value = ''
+  startMs.value = seg.start_ms
+  endMs.value = seg.end_ms
+}
+
+async function loadAll() {
+  try {
+    const [detail, seg, spks, cfg] = await Promise.all([
+      getTask(taskId.value),
+      getSegment(taskId.value, segmentId.value),
+      listSpeakers(taskId.value),
+      getPublicConfig(),
+    ])
+    task.value = detail
+    segment.value = seg
+    speakers.value = spks
+    config.value = cfg
+    fillForm(seg)
+    loadError.value = null
+    // resume polling if an operation for this segment is active
+    const active = (detail.operations || []).find(
+      (o) => o.segment_id === segmentId.value && (o.status === 'queued' || o.status === 'running'),
+    )
+    if (active && !reprocessing.value) {
+      reprocessing.value = true
+      pollOperation(active.op_id)
+    }
+  } catch (err) {
+    loadError.value = errorMessage(err)
+  }
+}
+
+async function refreshSegment() {
+  try {
+    const seg = await getSegment(taskId.value, segmentId.value)
+    segment.value = seg
+    speakers.value = await listSpeakers(taskId.value)
+  } catch (err) {
+    showToast(errorMessage(err), true)
+  }
+}
+
+async function onSave() {
+  if (!segment.value || busy.value) return
+  let speakerId: string | null
+  if (speakerChoice.value === '__NEW__') {
+    const candidate = customSpeaker.value.trim()
+    if (!SPEAKER_ID_RE.test(candidate)) {
+      showToast('新说话人 ID 需匹配字母/数字/下划线/连字符，长度 1~32', true)
+      return
+    }
+    speakerId = candidate
+  } else if (speakerChoice.value === '__NONE__') {
+    speakerId = null
+  } else {
+    speakerId = speakerChoice.value
+  }
+  saving.value = true
+  try {
+    const body: { text?: string; speaker_id?: string | null } = {}
+    if (text.value !== (segment.value.text || '')) body.text = text.value
+    if (speakerId !== segment.value.speaker_id) body.speaker_id = speakerId
+    if (!("text" in body) && !("speaker_id" in body)) {
+      showToast('没有需要保存的修改')
+      return
+    }
+    const updated = await patchSegment(taskId.value, segmentId.value, body)
+    segment.value = updated
+    speakers.value = updated.speakers || speakers.value
+    fillForm(updated)
+    showToast('已保存修改')
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) showToast('该片段正在重新处理，请稍后再试', true)
+    else showToast(`保存失败：${errorMessage(err)}`, true)
+  } finally {
+    saving.value = false
+  }
+}
+
+function validateBounds(): string | null {
+  if (!segment.value) return '片段未加载'
+  if (!Number.isInteger(startMs.value) || !Number.isInteger(endMs.value)) return '起止时间必须为整数毫秒'
+  if (startMs.value < 0 || endMs.value > totalDuration.value) return `时间范围需在 0 ~ ${totalDuration.value}ms 内`
+  if (startMs.value >= endMs.value) return '结束时间必须大于开始时间'
+  const maxLen = maxSegmentMs.value
+  if (maxLen > 0 && endMs.value - startMs.value > maxLen) return `片段长度不能超过 ${maxLen / 1000} 秒`
+  return null
+}
+
+async function onReprocess() {
+  if (!segment.value || busy.value) return
+  const boundsErr = validateBounds()
+  if (boundsErr) {
+    opError.value = boundsErr
+    return
+  }
+  if (dirty.value && !window.confirm('有未保存的文本/说话人修改，重新处理不会保存这些修改，是否继续？')) return
+  pause()
+  opError.value = null
+  reprocessing.value = true
+  try {
+    const res = await reprocessSegment(taskId.value, segmentId.value, {
+      start_ms: startMs.value,
+      end_ms: endMs.value,
+    })
+    pollOperation(res.op_id)
+  } catch (err) {
+    reprocessing.value = false
+    if (err instanceof ApiError && err.status === 409) opError.value = '该片段正在重新处理，请稍后再试'
+    else opError.value = `提交重处理失败：${errorMessage(err)}`
+  }
+}
+
+function pollOperation(opId: string) {
+  if (pollTimer !== null) window.clearTimeout(pollTimer)
+  const tick = async () => {
+    try {
+      const current = await getOperation(opId)
+      op.value = current
+      if (current.status === 'done') {
+        reprocessing.value = false
+        pollTimer = null
+        opError.value = null
+        await refreshSegment()
+        if (segment.value) fillForm(segment.value)
+        showToast('该片段已重新处理完成')
+        return
+      }
+      if (current.status === 'failed') {
+        reprocessing.value = false
+        pollTimer = null
+        opError.value = current.error?.message || '重新处理失败，原片段保持不变'
+        return
+      }
+      pollTimer = window.setTimeout(tick, 700)
+    } catch (err) {
+      opError.value = `查询处理状态失败：${errorMessage(err)}`
+      pollTimer = window.setTimeout(tick, 1500)
+    }
+  }
+  void tick()
+}
+
+async function togglePlay() {
+  if (!segment.value) return
+  if (playingSegmentId.value === segment.value.segment_id) {
+    pause()
+  } else {
+    await play(segment.value.segment_id, audioUrl.value)
+  }
+}
+
+function onBeforeUnload(ev: BeforeUnloadEvent) {
+  if (dirty.value) {
+    ev.preventDefault()
+    ev.returnValue = ''
+  }
+}
+
+onMounted(async () => {
+  await loadAll()
+  window.addEventListener('beforeunload', onBeforeUnload)
+})
+
+onBeforeUnmount(() => {
+  pause()
+  if (pollTimer !== null) window.clearTimeout(pollTimer)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+})
+</script>
+
+<template>
+  <div class="page narrow">
+    <header class="edit-header">
+      <button @click="router.push(`/tasks/${taskId}`)">← 返回片段列表</button>
+      <template v-if="segment">
+        <h1>片段 {{ segment.segment_id }}</h1>
+        <span class="muted">{{ formatDurationMs(segment.start_ms) }} – {{ formatDurationMs(segment.end_ms) }}</span>
+      </template>
+    </header>
+
+    <div v-if="loadError" class="card error-banner">
+      加载失败：{{ loadError }} <button @click="loadAll()">重试</button>
+    </div>
+
+    <template v-if="segment">
+      <section class="card">
+        <div class="row">
+          <button :class="{ primary: playingSegmentId === segment.segment_id }" @click="togglePlay">
+            {{ playingSegmentId === segment.segment_id ? '⏸ 停止试听' : '▶ 试听当前片段' }}
+          </button>
+          <span v-if="playError" class="error-text">⚠ {{ playError }}</span>
+          <span class="muted small">{{ segment.audio_file }}</span>
+        </div>
+        <div v-if="opError" class="error-banner inline-error">{{ opError }}</div>
+
+        <form class="form" @submit.prevent="onSave">
+          <div class="form-item">
+            <label class="field" for="speaker">说话人 ID</label>
+            <div class="row wrap">
+              <select id="speaker" v-model="speakerChoice" :disabled="busy">
+                <option value="__NONE__">（无 / 无语音）</option>
+                <option v-for="spk in speakers" :key="spk.speaker_id" :value="spk.speaker_id">
+                  {{ spk.display_name }}（{{ spk.speaker_id }}）
+                </option>
+                <option value="__NEW__">＋ 新建说话人…</option>
+              </select>
+              <input
+                v-if="speakerChoice === '__NEW__'"
+                v-model="customSpeaker"
+                type="text"
+                placeholder="新说话人 ID，如 speaker_2 或 guest"
+                maxlength="32"
+                :disabled="busy"
+              />
+            </div>
+          </div>
+
+          <div class="form-item">
+            <label class="field" for="asr-text">ASR 文本</label>
+            <textarea id="asr-text" v-model="text" rows="5" :disabled="busy" placeholder="片段 ASR 文本（可留空）" />
+          </div>
+
+          <div class="row">
+            <button type="submit" class="primary" :disabled="busy || !dirty">
+              {{ saving ? '保存中…' : '保存修改' }}
+            </button>
+            <span v-if="dirty" class="muted">有未保存的修改</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card reprocess-card">
+        <h2>从原始录音重新处理此片段</h2>
+        <p class="muted small">
+          将从降噪前的原始录音中切取该片段（可微调起止时间），重新执行增强 / 超分与 ASR；不重新运行说话人聚类，
+          说话人沿用当前设置，可保存后手动纠正。若失败，原片段保持不变。
+        </p>
+        <div class="bounds-row">
+          <div>
+            <label class="field" for="start-ms">开始 (ms)</label>
+            <input id="start-ms" v-model.number="startMs" type="number" min="0" :max="totalDuration" step="10" :disabled="busy" />
+          </div>
+          <div>
+            <label class="field" for="end-ms">结束 (ms)</label>
+            <input id="end-ms" v-model.number="endMs" type="number" min="0" :max="totalDuration" step="10" :disabled="busy" />
+          </div>
+          <div class="muted small bounds-hint">
+            原始音频总长 {{ totalDuration }} ms；单片段最长 {{ maxSegmentMs }} ms，微调外扩上限 ±{{ maxExpandMs }} ms
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" :disabled="busy" @click="onReprocess">
+            {{ reprocessing ? '重新处理中…' : '从原始录音重新处理' }}
+          </button>
+          <span v-if="reprocessing && op" class="muted">
+            阶段：{{ op.stage || 'queued' }}（{{ Math.round(op.progress || 0) }}%）
+          </span>
+        </div>
+        <ProgressBar v-if="reprocessing && op" :percent="op.progress || 0" :label="`重新处理中 · ${op.stage || '排队'}`" />
+        <div v-if="op && op.status === 'failed'" class="error-text">重处理失败：{{ op.error?.message }}</div>
+        <div v-if="op && op.status === 'done' && op.result" class="muted small">
+          最近一次重处理结果：文本「{{ op.result.text || '（空）' }}」，类型 {{ op.result.kind }}，增益 {{ op.result.gain_db?.toFixed(1) }} dB
+        </div>
+      </section>
+
+      <section class="card meta-card">
+        <h2>元信息</h2>
+        <div class="meta-grid">
+          <div><span class="muted">类型</span> <span class="badge" :class="segment.kind">{{ segment.kind }}</span></div>
+          <div><span class="muted">置信度</span> {{ segment.confidence === null ? '—' : segment.confidence.toFixed(2) }}</div>
+          <div><span class="muted">响度增益</span> {{ segment.gain_db >= 0 ? '+' : '' }}{{ segment.gain_db.toFixed(1) }} dB</div>
+          <div><span class="muted">响度</span> {{ segment.measured_lufs === null ? '—' : segment.measured_lufs.toFixed(1) + ' LUFS' }}</div>
+          <div><span class="muted">时间范围</span> {{ segment.start_ms }} – {{ segment.end_ms }} ms</div>
+          <div><span class="muted">说话人</span> {{ speakerDisplay(segment.speaker_id, speakers) }}</div>
+          <div><span class="muted">状态</span> {{ segment.edited ? '已人工修改' : '未修改' }}{{ segment.reprocessed ? ' · 已重处理' : '' }}</div>
+          <div><span class="muted">任务状态</span> {{ task ? STATUS_LABEL[task.status] || task.status : '—' }}</div>
+        </div>
+      </section>
+    </template>
+
+    <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.text }}</div>
+  </div>
+</template>
+
+<style scoped>
+.narrow {
+  max-width: 820px;
+}
+.edit-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.edit-header h1 {
+  margin: 0;
+  font-size: 20px;
+}
+section.card {
+  margin-bottom: 16px;
+}
+h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+.form {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.form-item {
+  max-width: 560px;
+}
+textarea {
+  width: 100%;
+  resize: vertical;
+}
+.wrap {
+  flex-wrap: wrap;
+}
+.small {
+  font-size: 12px;
+}
+.bounds-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 10px 0 14px;
+}
+.bounds-row input {
+  width: 140px;
+}
+.bounds-hint {
+  padding-bottom: 6px;
+}
+.reprocess-card {
+  border-color: #bfdbfe;
+}
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px 16px;
+  font-size: 13px;
+}
+.error-banner {
+  color: #b91c1c;
+  background: #fee2e2;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+.inline-error {
+  margin-top: 10px;
+}
+.error-text {
+  color: var(--danger);
+}
+</style>

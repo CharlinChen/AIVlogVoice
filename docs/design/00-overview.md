@@ -8,7 +8,7 @@
 AIVlogVoice 是一个本地部署、单用户（无需登录）的 Vlog 音频处理 Web 工具：
 
 - 上传一份音频（可达 2 小时以上），自动生成独立工作区
-- 自动执行：预处理 → 降噪/人声增强 → 频谱超分 → ASR（含匿名说话人聚类与句子级时间轴）→ 时间轴连续化 → 片段切分/响度归一/MP3 编码
+- 自动执行：预处理 → 降噪/人声增强 → ASR（含匿名说话人聚类与句子级时间轴）→ 时间轴连续化 → 片段切分/逐片段升采样（16k→48k）/响度归一/MP3 编码
 - 前端按时间顺序展示全部片段（含低置信与疑似无人声片段），支持按说话人筛选、行内播放、编辑文本/说话人、对单一原始片段重新降噪+ASR（独立页面）
 - 全部检查完可导出 JSON（说话人 ID、ASR 文本、片段音频文件名）
 
@@ -19,14 +19,14 @@ AIVlogVoice 是一个本地部署、单用户（无需登录）的 Vlog 音频�
 | 需求点 | 承载模块 | 设计文档 |
 |---|---|---|
 | F1/I6/I8 前端页面、纵向片段列表、筛选、编辑页 | `frontend/` | `03-frontend.md` |
-| F2/I1 上传、工作区隔离、过程文件落盘 | `api/files.py`、`services/workspace.py` | `02-backend-framework.md` §3、§4 |
+| F2/I1 上传、工作区隔离、过程文件落盘 | `api/tasks.py`、`services/workspace.py` | `02-backend-framework.md` §3、§4 |
 | F3 降噪、人声增强 | `pipeline/enhance.py`、`pipeline/models.py` | `01-audio-pipeline.md` §4 |
-| I5 频谱超分 | `pipeline/super_resolution.py` | `01-audio-pipeline.md` §5 |
+| I5 频谱升采样（输出阶段逐片段） | `pipeline/super_resolution.py`、`pipeline/splitter.py` | `01-audio-pipeline.md` §5、§9 |
 | F3/I3 ASR、时间轴、说话人 ID | `pipeline/asr.py` | `01-audio-pipeline.md` §7 |
 | I7 低置信/无人声片段、连续时间轴 | `pipeline/contiguity.py` | `01-audio-pipeline.md` §8 |
 | I4/I5 片段切分、响度归一、MP3 分说话人目录 | `pipeline/splitter.py`、`pipeline/loudness.py` | `01-audio-pipeline.md` §6、§9 |
 | I2 后台处理、进度条 | `services/task_queue.py`、`services/progress.py`、`processor/worker.py` | `02-backend-framework.md` §4、§5 |
-| I8 片段编辑、原始片段重处理 | `api/segments.py`、`pipeline/reprocess.py` | `01-audio-pipeline.md` §10、`02-backend-framework.md` §4.8 |
+| I8 片段编辑、原始片段重处理 | `api/segments.py`、`services/speakers.py`、`pipeline/reprocess.py` | `01-audio-pipeline.md` §10、`02-backend-framework.md` §4.8 |
 | I9 导出 JSON | `services/export.py` | `04-data-model-and-export.md` §4 |
 | F4 演示安全 | `config.py`、`api` 中间件 | `05-deployment-and-testing.md` §2 |
 | 可配置模型 | `config.py`、`configs/*.yaml` | `02-backend-framework.md` §6 |
@@ -68,30 +68,37 @@ backend/
   main.py                 应用入口（创建 FastAPI、启动 worker、注册路由）
   config.py               配置加载（YAML + 环境变量），模型 profile
   api/
-    tasks.py              上传/列表/详情/删除/结果/导出
-    segments.py           片段 PATCH、重处理、音频播放
+    deps.py               共享应用状态、错误格式、进度读取、上传文件名清洗
+    tasks.py              上传/列表/详情/删除/重试/结果/导出、公开配置
+    segments.py           片段详情、音频播放（Range）、PATCH、重处理提交
+    speakers.py           说话人列表/新建/重命名
     operations.py         重处理操作状态查询
   services/
-    workspace.py          工作区路径、result/progress 原子读写、工作区锁
+    workspace.py          工作区路径、result/progress 原子读写、工作区锁、结果校验
     task_queue.py         优先级队列、任务状态机、worker 循环
-    progress.py           阶段进度计算与落盘
+    progress.py           阶段进度计算、内存进度与节流落盘
     export.py             导出 JSON 生成
-    cleanup.py            工作区删除与过期清理
+    cleanup.py            启动时修复 interrupted 任务
+    speakers.py           说话人显示名、ensure_speaker/计数重算、片段编辑事务、音频文件移动
   pipeline/
     preprocess.py         ffprobe 读取、格式归一、16k/48k WAV 生成
-    models.py             ClearerVoice/FunASR 模型加载与缓存
+    models.py             ClearerVoice/FunASR 模型加载与缓存（含假模型）
     enhance.py            降噪/人声增强
-    super_resolution.py   频谱超分
+    super_resolution.py   频谱升采样（16k→48k，输出阶段逐片段/重处理编码调用）
     asr.py                FunASR 调用与结果归一化
+    speaker_cluster.py    长音频分块说话人聚类（绕过 FunASR UMAP 塌缩分支）
     contiguity.py         间隙补全、低置信/无语音标注、时间轴连续化
     loudness.py           响度测量、增益计算、限幅
-    splitter.py           片段切分、超分、响度、MP3 编码、目录落地
-    reprocess.py          片段级重处理（切片→增强→超分→ASR→重编码）
+    splitter.py           片段切分、逐片段升采样、响度归一、MP3 编码、目录落地
+    reprocess.py          片段级重处理（切片→仅说话人片段增强→ASR→边界修补；升采样在编码阶段）
     offsets.py            分段推理偏移合并工具
+    ffmpeg_utils.py       ffmpeg/ffprobe 子进程封装（参数数组，无 shell）
+    errors.py             PipelineError 定义
+    main_runner.py        主流程编排、阶段复用与 result 构造
   processor/
     worker.py             job 分发（MainJob / SegmentReprocessJob）
   models/
-    schemas.py            Pydantic 请求/响应、内部数据模型
+    schemas.py            数据模型定义（SCHEMA_VERSION 单一来源）
 frontend/                 Vue 3 + Vite SPA（见 03）
 configs/
   default.yaml            默认配置（模型 profile、阈值、编码参数）
@@ -104,11 +111,11 @@ data/                     运行期数据（工作区、上传临时目录），
 上传音频
   │ POST /api/tasks（流式落盘 original/<清洗文件名>）
   ▼
-[queued] ──worker──▶ preprocess ─▶ enhance ─▶ super_resolution ─▶ asr
-                                                                 │
-  normalize（归一化 + 偏移回到原时间轴） ◀──────────────────────────┘
-  contiguity（补空 + 低置信/无语音标注，时间轴连续）
-  split（切分 → 每段响度归一 + 超分 + MP3 编码 → 分说话人目录）
+[queued] ──worker──▶ preprocess ─▶ enhance ─▶ asr（16k 增强音频）
+                                              │
+  normalize（归一化 + 偏移回到原时间轴） ◀──────┘
+  contiguity（句内大静音拆分 + 补空 + 低置信/无语音标注，时间轴连续 + 边界声学吸附）
+  split（切 16k → 仅说话人片段升采样 48k（MossFormer2_SR_48K），非说话人保持 16k → 响度归一 + MP3 编码 → 分说话人目录）
   finalize（result.json 原子写、status=done）
   │
   ▼
@@ -119,8 +126,8 @@ data/                     运行期数据（工作区、上传临时目录），
   ├─ 筛选：前端按 speaker_id 过滤
   ├─ 编辑：PATCH /api/tasks/{id}/segments/{seg_id}
   └─ 重处理：POST /api/tasks/{id}/segments/{seg_id}/reprocess
-        → 队列（高优先级）→ 切原始片段 → enhance → (super_resolution) → asr
-        → 更新片段并重编码 mp3 → 回写 result.json
+        → 队列（高优先级）→ 切原始片段（16k）→ 仅说话人片段 enhance → asr
+        → 更新片段并重编码 mp3（说话人片段升采样 48k；非说话人保持 16k）→ 回写 result.json
   │
   ▼
 导出：POST /api/tasks/{id}/export → exports/export_<ts>.json → 下载

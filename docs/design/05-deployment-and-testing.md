@@ -12,16 +12,22 @@
 | ClearerVoice | `pip install clearvoice` | 模型首次运行自动下载到缓存目录 |
 | FunASR | `pip install funasr modelscope` | 同上 |
 
-`pyproject.toml` 依赖（参考）：
+`pyproject.toml` 依赖（与参考仓库声明一致，已锁定版本）：
 
 ```toml
 dependencies = [
-  "fastapi", "uvicorn[standard]", "pydantic>=2", "python-multipart", "pyyaml",
-  "clearvoice", "funasr", "modelscope", "torch", "torchaudio", "numpy", "soundfile",
+  "fastapi==0.168.3", "uvicorn[standard]==0.58.0", "pydantic==2.14.4",
+  "python-multipart==0.0.37", "pyyaml==6.0.5",
+  "clearvoice==0.1.2", "funasr==1.4.29", "modelscope==1.40.3",
+  "torch==2.11.0", "torchaudio==2.11.0", "numpy==1.26.4", "soundfile==0.12.1",
 ]
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "httpx==0.29.0"]
 ```
 
-开发依赖：`pytest`、`httpx`（TestClient）。GPU 版 torch 需按 CUDA 版本安装（`pip install torch --index-url https://download.pytorch.org/whl/cu121`，按实际驱动调整）。
+版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29 及其 `docs/community_growth_20k.md` 记录的已验证 GPU 组合（`torch 2.11.0+cu128` + `torchaudio 2.11.0+cu128`）。GPU 版 torch 需从 `https://download.pytorch.org/whl/cu128` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）；`torchvision==0.26.0+cu128` 随同安装。CPU-only 环境可用 CPU wheel 安装同版本 torch。
+
+模型缓存：`storage.model_cache_dir`（默认 `./data/models`）下 `clearvoice/checkpoints/<模型名>` 与 `modelscope/`；HuggingFace 不可直连时设置 `HF_ENDPOINT=https://hf-mirror.com`。
 
 ### 1.1 环境变量
 
@@ -30,6 +36,10 @@ dependencies = [
 | `AIVLOG_CONFIG` | 配置文件路径（默认 `configs/default.yaml`） |
 | `AIVLOG_DATA_DIR` | 数据根目录（覆盖配置） |
 | `AIVLOG_FAKE_MODELS=1` | 使用假模型执行 pipeline（联调/测试，无 GPU 可用） |
+| `AIVLOG_LOG_LEVEL` | 日志级别（默认 INFO，DEBUG 输出分块/阶段细节） |
+| `MODELSCOPE_CACHE` | FunASR 模型缓存（默认 `<model_cache_dir>/modelscope`，已设置时优先） |
+| `HF_HOME` / `HF_HUB_CACHE` | HuggingFace 缓存（默认 `<model_cache_dir>/huggingface`） |
+| `HF_ENDPOINT` | HuggingFace 镜像（如 `https://hf-mirror.com`） |
 
 ## 2. 演示安全（无需登录）
 
@@ -96,6 +106,13 @@ configs/default.yaml  # 入库
 | `reprocess` | 边界校验、失败不改原数据、成功后回写与文件替换 |
 
 测试用 `AIVLOG_FAKE_MODELS=1` 与小型合成音频（ffmpeg 生成正弦/静音/噪声 wav），不依赖 GPU。
+
+当前实现已覆盖的测试文件（`tests/`，45 项全部通过）：`test_offsets.py`、`test_contiguity.py`（含 normalize）、`test_loudness.py`、`test_export.py`、`test_workspace.py`、`test_speaker_cluster.py`（分块聚类）、`test_api.py`（上传/管线/列表/详情/播放 Range/PATCH 与文件移动/重处理/边界修改连续性/导出/删除/重试/路径穿越/说话人管理）。前端以 `npm run build`（`vue-tsc` + `vite`）校验类型与打包。
+
+实现补充说明（与设计 §4 相关）：
+- `AIVLOG_FAKE_MODELS=1` 的假模型：增强/超分为音频拷贝或重采样，ASR 生成周期性确定性 `sentence_info`（含两个说话人与间隙），VAD 返回该周期语音区间；模型缓存命中路径仍走真实 `ModelCache` 接口。
+- 启动时 `models.release_all()` 在 lifespan 结束时清理缓存并释放 CUDA 显存；`ModelCache` 在真实模式下对 ClearerVoice 与 FunASR 模型做 LRU 淘汰（默认各保留 2 个）。
+- 前端出图/样式为轻量手写 CSS（无 UI 库），符合 03 文档；筛选状态写入 URL query `?speaker=`。
 
 ### 4.2 真实模型验证（对照参考方案 §7）
 

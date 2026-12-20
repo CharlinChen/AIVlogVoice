@@ -16,28 +16,28 @@
   ▼ Stage 2 enhance（降噪 / 人声增强，ClearerVoice）
   └─ work/audio_enhanced_16k.wav（采样率由模型决定，已记录）
   │
-  ▼ Stage 3 super_resolution（频谱超分，ClearerVoice SR；可开关，默认按配置）
-  └─ work/audio_superres_48k.wav
+  ▼ Stage 3 asr（FunASR: VAD + ASR + 标点 + CAM++ 聚类）
+  └─ 原始句子列表（text, start_ms, end_ms, spk，含 token 级时间戳）
   │
-  ▼ Stage 4 asr（FunASR: VAD + ASR + 标点 + CAM++ 聚类）
-  └─ 原始句子列表（text, start_ms, end_ms, spk）
-  │
-  ▼ Stage 5 normalize
+  ▼ Stage 4 normalize
   └─ 归一化 Segment 列表（时间回到原时间轴、单位 ms、字段兼容、非法过滤）
   │
-  ▼ Stage 6 contiguity
-  └─ 连续时间轴 Segment 列表（补 non_speech / 标 low_confidence）
+  ▼ Stage 5 contiguity
+  ├─ 句内大静音拆分（VAD 静音间隙）
+  ├─ 连续时间轴 Segment 列表（补 non_speech / 标 low_confidence）
+  └─ 共享边界声学吸附（能量谷底）
   │
-  ▼ Stage 7 split
-  ├─ 按片段 start/end 从「增强/超分后音频」切出
-  ├─ 每片段：响度归一（增益 + 限幅）、MP3 编码（DVD 质量）
+  ▼ Stage 6 split
+  ├─ 按片段 start/end 从 16k 增强（或原始）音频切出
+  ├─ 每片段：升采样 16k→48k（MossFormer2_SR_48K；失败降级重采样）
+  ├─ 每片段：响度归一（增益 + 限幅）、MP3 编码（DVD 质量 48kHz）
   └─ 落盘 output/speakers/<speaker_id>/<segment_id>.mp3 或 output/non_speech/
   │
-  ▼ Stage 8 finalize
+  ▼ Stage 7 finalize
   └─ 写 result.json，status=done
 ```
 
-阶段拆分原因：增强与超分只做一次全量处理，切片时按时间裁切，避免对每段单独加载模型与重复推理；片段级重处理（§10）才走「单段增强+超分」路径。
+阶段拆分原因：增强只做一次全量处理（提高 VAD/ASR 准确性），切片时按时间裁切；**升采样（超分）不是 ASR 前置步骤**——ASR 用 16 kHz 增强音频识别，升采样 48 kHz 放到输出阶段**逐片段**做（`MossFormer2_SR_48K`），保证成品 MP3 为 48 kHz 宽带音频。片段级重处理（§10）只对说话人片段走增强、其余片段跳过增强，升采样统一在编码前做。
 
 ## 2. 输入音频与预处理（preprocess）
 
@@ -107,13 +107,15 @@ enhancer.write(output, output_path=chunk_out)
 - 若 `enhance.enabled=false`，跳过该阶段，后续使用 `audio_original_16k.wav`（便于做原始/增强对照，参考方案 §4.2）。
 - 失败处理：单块失败重试 1 次；仍失败则阶段失败，任务 `failed`，保留已产出文件。
 
-## 5. 频谱超分（super_resolution）
+## 5. 频谱超分 / 输出升采样（super_resolution.py）
 
-- 作用：把低采样率/窄带音频（默认 16k）恢复为 48k 宽带音频，提升高频细节；对应需求中“音量小的放大音量（超分）”的频谱超分部分，响度部分见 §6。
-- 适配层：`get_sr_model(profile)`；ClearerVoice 的 `task="speech_super_resolution"`。模型名通过配置 `sr.model` 指定（例如 `MossFormer2_SR_48K`；若所选 ClearerVoice 版本中模型名/任务名不同，仅改配置即可，代码不硬编码）。输入采样率 16k、输出 48k 是默认配置 `sr.input_sr=16000`、`sr.output_sr=48000`。
-- 开关：`sr.enabled`。默认 `true`；当 `enhance.model` 本身输出 48k（如 `MossFormer2_SE_48K`）时，SR 可关闭或改为 48k→48k（配置 `sr.applies_when_below_sr`）。
-- 执行：同样按 §3 分块推理与合并，输出 `work/audio_superres_48k.wav`，长度须与原始一致。
-- 若 SR 模型不可用/加载失败：记录 `sr_skipped`，继续后续阶段（不阻塞任务），片段仍输出 48k（由增强音频重采样到 48k 编码）。
+- 作用：把 16 kHz 片段音频升采样为 48 kHz 宽带音频（提升高频细节、使成品 MP3 为 48 kHz 宽带），对应需求中“超分”的频谱部分；响度部分见 §6。
+- **执行位置**：在输出阶段（§9 split / §10 重处理编码）**逐片段**执行，不在 ASR 之前执行——ASR 直接使用 16 kHz 增强音频，避免对每段重复加载模型（主流程只加载一次模型并由 worker 串行使用 GPU）。
+- **仅对说话人片段**（`speaker_id` 非空）执行超分：非说话人片段（`non_speech` / 无说话人的 `low_confidence`）不做超分也不重采样，按 16 kHz 直接响度归一（默认跳过）并编码 MP3（`encode_mp3(sample_rate=16000)`）。说话人片段的成品 MP3 为 48 kHz（超分失败时降级重采样 48k）。
+- 适配层：ClearerVoice 的 `task="speech_super_resolution"`；模型名/输入输出采样率走配置 `sr.model`（默认 `MossFormer2_SR_48K`）、`sr.input_sr`（16000）、`sr.output_sr`（48000）。
+- 开关：`sr.enabled`（默认 `true`）。为 `false` 时输出阶段直接以 ffmpeg 重采样到 48 kHz（不加载 SR 模型），片段编码逻辑不变。
+- 逻辑：`splitter.render_segment_audio()` 对切出的 16 kHz 片段调用 `superresolve_file()`，成功后做响度归一 → MP3 编码；**单片段 SR 失败**时记录 `sr_skipped` 事件并降级为 ffmpeg 重采样到 48 kHz（不阻塞任务，成品仍为 48 kHz）。
+- `super_resolution.py::run_super_resolution()`（整条音频分块超分 runner）不再属于主流程阶段，仅保留供离线/CLI 使用。
 
 ## 6. 响度归一（loudness.py）
 
@@ -156,6 +158,11 @@ results = model.generate(
 
 - 输入选择：`cfg.asr.input_source`（`"enhanced"` 默认 / `"original"`），用于原始/增强对照验证。
 - 长音频：FunASR 内部基于 VAD 切分与批处理；若配置要求外层再分块（超大文件、显存不足），按 §3 分块调用并合并 `sentence_info`（偏移加回、重叠去重）。
+- **长音频说话人聚类（分块谱聚类）**：FunASR `ClusterBackend` 在 embedding 数量 ≥ 2048 时切换到 UMAP+HDBSCAN 分支，超长音频（如 90 分钟以上、数千句）会塌缩成单一说话人（实测 4081 个 embedding 中 4060 个被归为 speaker_0）。`ModelCache.funasr` 在加载带 `spk_model` 的 `AutoModel` 后将其 `cb_model` 替换为 `pipeline/speaker_cluster.py::ChunkedSpeakerCluster`：
+  1. 将全部 embedding 按 `asr.spk_chunk_size`（默认 2048）分段，每段独立做谱聚类（每段 embedding 数 < 2048，走原谱聚类路径，不触发 UMAP）；
+  2. 每段每个本地说话人均匀抽样至多 `asr.spk_cluster_samples`（默认 10）个 embedding，汇总全部样本做第二次谱聚类，建立「(段, 本地说话人) → 全局说话人」对应关系（多数投票）；
+  3. 将每段本地标签映射为全局标签并按首次出现重编号为 `speaker_0..K-1`；总 embedding 数 ≤ `spk_chunk_size` 时直接走 FunASR 原路径（保持小文件行为一致）。
+  该聚类与 FunASR 的 `spk_embedding` 来自同一模型（`cam++`），说话人编号语义不变（当前任务内匿名、从 0 起）。
 - 已知约束（参考方案 §3.2）：配置 `spk_model` 时必须配置 `vad_model`；说话人 ID 只在当前任务内有效，匿名。
 - 模型加载失败 → 重试一次 → 失败则任务失败（ASR 为核心输出，不允许静默跳过）。
 
@@ -190,7 +197,7 @@ results = model.generate(
 算法：
 
 1. 将归一化后的片段按 `start_ms` 排序。丢弃完全被另段包含（时间范围相同、文本相同）的重复段。
-2. 设置合并阈值 `contiguity.bridge_gap_ms`（默认 300ms）：相邻两 ASR 片段间隙 `< bridge_gap_ms` 时直接紧贴（前段 end = 后段 start 的中点分配，或整体延长前段到后段 start：采用“中点分配”，即 gap 一半并入前段、一半并入后段；记入 `result` 的 `timeline_notes`）。
+2. 设置合并阈值 `contiguity.bridge_gap_ms`（默认 800ms；短停顿不单独成段以控制片段总数）：相邻两 ASR 片段间隙 `< bridge_gap_ms` 时直接紧贴（前段 end = 后段 start 的中点分配，或整体延长前段到后段 start：采用“中点分配”，即 gap 一半并入前段、一半并入后段；记入 `result` 的 `timeline_notes`）。
 3. 间隙 `>= bridge_gap_ms`：生成 `non_speech` 片段覆盖该间隙（`speaker_id=null`、`text=""`、无增益、标记 `kind="non_speech"`）。若该间隙内有 VAD 检测到的语音（可另跑一次 `fsmn-vad` 或在 ASR 阶段保留 VAD 区间）但 ASR 无文本，则标记 `kind="low_confidence"`（疑似有语音但未识别出文本）。
 4. 尾部：末段 `end_ms < duration` 时追加 `non_speech` 片段补到 `duration`；首段 `start_ms > 0` 时前置 `non_speech` 补到 0。
 5. 顺序重新生成 `segment_id`：`seg_{序号:04d}`（按时间顺序），原有 `raw_id` 可保留在调试信息中。
@@ -213,21 +220,25 @@ results = model.generate(
 
 ### 9.1 切分源
 
-默认从 `work/audio_superres_48k.wav`（若 SR 可用）或 `work/audio_enhanced.wav`（重采样到 48k 后）切取；配置 `split.source` 可为 `enhanced` / `superres`。切取命令使用精确时间：
+默认从 `work/audio_enhanced.wav`（16 kHz 增强后音频）切取；配置 `split.source` 可为 `enhanced`（默认）或 `original`（`work/audio_original_16k.wav`）。切取命令使用精确时间：
 
 ```bash
-ffmpeg -y -ss <start_ms/1000> -to <end_ms/1000> -i <source_48k.wav> -ac 1 -ar 48000 -c:a pcm_s16le <seg_tmp.wav>
+ffmpeg -y -ss <start_ms/1000> -to <end_ms/1000> -i <source_16k.wav> -ac 1 -ar 16000 -c:a pcm_s16le <seg_tmp.wav>
 ```
 
 - 使用输入侧定位 `-ss` 前置于 `-i` 时帧级精度对 PCM WAV 足够精确；切取后再按 `end_ms-start_ms` 校验长度，偏差超过 20ms 时改用 `atrim` 滤镜按样本裁剪。
 
 ### 9.2 每片段处理顺序
 
-1. 响度归一（§6）得到 `gain_db` 与处理后 WAV；
-2. MP3 编码（DVD 质量）：
+1. **升采样**（§5，`sr.enabled=true` 且 `speaker_id` 非空时）：16 kHz 片段 → MossFormer2_SR_48K → 48 kHz WAV；失败/关闭时 ffmpeg 重采样到 48 kHz。**非说话人片段跳过升采样与重采样**，保持 16 kHz。
+2. 响度归一（§6）得到 `gain_db` 与处理后 WAV（说话人片段在 48 kHz 上、非说话人片段在 16 kHz 上测量/施加）。
+3. MP3 编码（DVD 质量）：
 
 ```bash
-ffmpeg -y -i <seg_processed.wav> -c:a libmp3lame -q:a 4 -ar 48000 <out.mp3>
+# 说话人片段（48 kHz）
+ffmpeg -y -i <seg_processed_48k.wav> -c:a libmp3lame -q:a 4 -ar 48000 <out.mp3>
+# 非说话人片段（16 kHz，未升采样）
+ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 ```
 
 - `-q:a 4` 为 LAME VBR 的“DVD 质量”档（平均约 165 kbps，48kHz 立体声/单声道均适用）。参数放配置 `encode.lame_q`。
@@ -235,7 +246,7 @@ ffmpeg -y -i <seg_processed.wav> -c:a libmp3lame -q:a 4 -ar 48000 <out.mp3>
 
 ### 9.3 并发与性能
 
-- 长音频片段数可能上千（尤其补 non_speech 后）：手机/长录音 2h → 语音句约数百到数千。切分循环使用线程池（2~4 并发）调用 ffmpeg 子进程，CPU 侧不占 GPU。
+- 长音频片段数可能上千（尤其补 non_speech 后）：手机/长录音 2h → 语音句约数百到数千。逐片段升采样需要 GPU 模型，worker 内串行执行（单 GPU，不并发推理）；`sr.enabled=false` 时仅剩 ffmpeg 的切分/重采样/编码，使用线程池（`split.concurrency`，默认 4）并发。
 - 逐段完成后更新内存进度（已完成片段数/总片段数），按 1% 粒度落盘。
 - 片段总数上限 `split.max_segments`（默认 5000）防止异常数据导致磁盘爆炸；超限时合并过短 non_speech 并告警。
 
@@ -264,12 +275,11 @@ ffmpeg -y -i <seg_processed.wav> -c:a libmp3lame -q:a 4 -ar 48000 <out.mp3>
 
 1. **切片**：从 `original/<源文件>` 切出 `[start_ms, end_ms]` 到 `work/raw_segments/<segment_id>_orig.wav`（保留原始多声道/采样率）。可按配置向前后扩展 `reprocess.context_pad_ms`（默认 0）以给增强模型上下文，但输出/时间戳只取目标区间。
 2. **转 16k**：生成单声道 16k WAV（ASR/增强输入）。
-3. **增强**（§4 模型，单段直接推理）；若 `enhance.enabled=false` 跳过。
-4. **超分**（§5，按配置开关）。
-5. **ASR**：**不运行说话人聚类**（不检查说话人、不改变聚类），沿用该片段原 `speaker_id`；调用 FunASR 时可不传 `spk_model`（仅 VAD+ASR+标点），用 `audio_original`/增强后单段音频识别，取文本与置信度；若识别出多个句子，文本按标点空格拼接，时间范围不超出原片段（取最早 start 与最晚 end 合并为一句）。
-6. **响度归一 + MP3 编码**：按 §6/§9.2 重新生成 mp3，覆盖原 `audio_file`（原子替换：写临时文件后 `os.replace`）。
-7. **回写**：更新该 segment 的 `text`、`confidence`、`kind`（文本非空→`speech`；空且低置信→`low_confidence`/`non_speech` 判定规则见 §8）、`gain_db`、`reprocessed=true`、`reprocessed_at`、`audio_file`；`speaker_id` 默认保持原值（用户可在编辑页同时修改，随保存提交）。边界未变化时 `start_ms/end_ms` 不变。
-8. **边界变化处理**：若用户修改了 `start_ms/end_ms`，重处理成功后将该片段边界更新为新值并修补相邻段以保持连续性不变量：新边界覆盖到的邻居片段被裁剪或删除，新边界未覆盖的残余时间范围生成或调整相邻 `non_speech` 片段（沿用原 `segment_id` 的部分节点，新增节点按时间顺序重排 `segment_id` 的序号并同步重命名/移动其 mp3 文件；受影响的邻居若只是被裁剪则保留其 `segment_id`）。`result.json` 校验不变量通过后才原子写入，否则整个操作回滚为失败。
+3. **增强**（§4 模型，单段直接推理）：**仅对说话人片段**（有 `speaker_id` 或文本非空/被判为 speech）执行；背景/非说话人片段（`non_speech`、无说话人的片段）跳过增强，直接对 16k 原始切片做 ASR。若 `enhance.enabled=false` 跳过。
+4. **ASR**：**不运行说话人聚类**（不检查说话人、不改变聚类），沿用该片段原 `speaker_id`；调用 FunASR 时可不传 `spk_model`（仅 VAD+ASR+标点），用增强后（或跳过后原始）16k 单段音频识别，取文本与置信度；若识别出多个句子，文本按标点空格拼接，时间范围不超出原片段（取最早 start 与最晚 end 合并为一句）。
+5. **升采样 + 响度归一 + MP3 编码**：按 §5/§6/§9.2 对该片段 16k 结果逐片段升采样 48k、响度归一、编码 mp3，覆盖原 `audio_file`（原子替换：写临时文件后 `os.replace`）。
+6. **回写**：更新该 segment 的 `text`、`confidence`、`kind`（文本非空→`speech`；空且低置信→`low_confidence`/`non_speech` 判定规则见 §8）、`gain_db`、`reprocessed=true`、`reprocessed_at`、`audio_file`；`speaker_id` 默认保持原值（用户可在编辑页同时修改，随保存提交）。边界未变化时 `start_ms/end_ms` 不变。
+7. **边界变化处理**：若用户修改了 `start_ms/end_ms`，重处理成功后将该片段边界更新为新值并修补相邻段以保持连续性不变量：新边界覆盖到的邻居片段被裁剪或删除，新边界未覆盖的残余时间范围生成或调整相邻 `non_speech` 片段（沿用原 `segment_id` 的部分节点，新增节点按时间顺序重排 `segment_id` 的序号并同步重命名/移动其 mp3 文件；受影响的邻居若只是被裁剪则保留其 `segment_id`）。`result.json` 校验不变量通过后才原子写入，否则整个操作回滚为失败。
 
 - 并发控制：同一任务的编辑/重处理全部经工作区锁串行；重处理任务期间该 `segment_id` 锁定，重复提交返回 409。
 - 重处理操作作为一条 `operation` 记录在 `progress.json`/任务列表，前端轮询 `GET /api/operations/{op_id}` 或 `GET /api/tasks/{id}` 中的 `operations` 取得进度与结果。
@@ -281,11 +291,10 @@ ffmpeg -y -i <seg_processed.wav> -c:a libmp3lame -q:a 4 -ar 48000 <out.mp3>
 |---|---|---|---|
 | preprocess | 否 | 秒级~分钟级 | ffmpeg 磁盘 IO |
 | enhance | 是 | 分块推理，主要耗时 | 显存取决于模型 |
-| super_resolution | 是 | 分块推理 | 与增强模型不同时驻留时也可按需交换/释放 |
 | asr | 是 | 主要耗时（VAD+ASR+聚类） | `batch_size_s` 调显存 |
-| split | 否 | 分钟级（ffmpeg 多进程） | CPU 多核 |
+| split | 是（逐片段 SR） | 逐片段升采样与编码 | 每片段 MossFormer2_SR_48K（~0.3s/片段，模型缓存后）；`sr.enabled=false` 时纯 ffmpeg 可并发 |
 
-- 模型驻留策略：worker 内 LRU 缓存（默认保留最近使用的 1 个 ClearerVoice 模型 + FunASR pipeline）；切换模型时释放旧模型 `torch.cuda.empty_cache()`。阶段顺序固定为 enhance → sr → asr，同一任务内尽量减少切换。
+- 模型驻留策略：worker 内 LRU 缓存（默认保留最近使用的 2 个 ClearerVoice 模型 + FunASR pipeline）；切换模型时释放旧模型 `torch.cuda.empty_cache()`。主流程模型使用顺序固定为 enhance → asr → split（逐片段 SR），同一任务内尽量减少切换。
 - 大文件落盘：所有阶段产物写磁盘，不整段常驻内存。
 
 ## 12. 错误处理与可观测性

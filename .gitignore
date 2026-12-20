@@ -23,7 +23,11 @@ data/
 # 前端
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 参考仓库（本地克隆，不入库）
+参考仓库代码/

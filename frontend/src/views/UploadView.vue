@@ -1,0 +1,292 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { deleteTask, getPublicConfig, listTasks, retryTask, uploadTask } from '../api/tasks'
+import type { PublicConfig, TaskSummary } from '../types'
+import { errorMessage } from '../api/client'
+import { formatDateTime, formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
+import ProgressBar from '../components/ProgressBar.vue'
+import UploadDropzone from '../components/UploadDropzone.vue'
+import { usePolling } from '../composables/usePolling'
+
+const router = useRouter()
+const tasks = ref<TaskSummary[]>([])
+const config = ref<PublicConfig | null>(null)
+const loading = ref(true)
+const loadError = ref<string | null>(null)
+const toast = ref<{ text: string; error?: boolean } | null>(null)
+const uploads = ref<{ name: string; percent: number; abort: () => void; status: 'uploading' | 'done' | 'error' | 'aborted'; error?: string }[]>([])
+
+function showToast(text: string, error = false) {
+  toast.value = { text, error }
+  window.setTimeout(() => {
+    if (toast.value?.text === text) toast.value = null
+  }, 3200)
+}
+
+async function refreshTasks(): Promise<boolean> {
+  try {
+    tasks.value = await listTasks()
+    loadError.value = null
+    return tasks.value.some((t) => t.status === 'running' || t.status === 'queued')
+  } catch (err) {
+    loadError.value = errorMessage(err)
+    throw err
+  }
+}
+
+const polling = usePolling(refreshTasks, 1000)
+
+async function uploadOne(file: File) {
+  const controller = new AbortController()
+  const entry = {
+    name: file.name,
+    percent: 0,
+    abort: () => controller.abort(),
+    status: 'uploading' as 'uploading' | 'done' | 'error' | 'aborted',
+    error: undefined as string | undefined,
+  }
+  uploads.value.push(entry)
+  try {
+    await uploadTask(
+      file,
+      (p) => {
+        entry.percent = p
+      },
+      controller.signal,
+    )
+    entry.status = 'done'
+    showToast(`已上传 ${file.name}，开始处理`)
+    await refreshTasks()
+    polling.start()
+  } catch (err: any) {
+    if (err?.code === 'aborted') {
+      entry.status = 'aborted'
+    } else {
+      entry.status = 'error'
+      entry.error = errorMessage(err)
+      showToast(`上传失败: ${entry.error}`, true)
+    }
+  }
+}
+
+async function onFiles(files: File[]) {
+  for (const f of files) {
+    await uploadOne(f)
+  }
+}
+
+async function onRetry(taskId: string) {
+  try {
+    await retryTask(taskId)
+    showToast('已重新排队')
+    await refreshTasks()
+    polling.start()
+  } catch (err) {
+    showToast(errorMessage(err), true)
+  }
+}
+
+async function onDelete(task: TaskSummary) {
+  if (!window.confirm(`确认删除任务「${task.filename}」？工作区文件将一并删除。`)) return
+  try {
+    await deleteTask(task.task_id)
+    showToast('已删除')
+    await refreshTasks()
+  } catch (err) {
+    showToast(errorMessage(err), true)
+  }
+}
+
+function openTask(task: TaskSummary) {
+  void router.push(`/tasks/${task.task_id}`)
+}
+
+onMounted(async () => {
+  try {
+    config.value = await getPublicConfig()
+  } catch {
+    config.value = null
+  }
+  try {
+    await refreshTasks()
+    if (tasks.value.some((t) => t.status === 'running' || t.status === 'queued')) {
+      polling.start()
+    }
+  } finally {
+    loading.value = false
+  }
+})
+</script>
+
+<template>
+  <div class="page">
+    <header class="spread header">
+      <div>
+        <h1>AIVlogVoice</h1>
+        <div class="muted">
+          Vlog 音频自动降噪增强 · 频谱超分 · ASR 说话人分离 · 片段切分导出
+          <span v-if="config"> · 配置：{{ config.model_profile }} / {{ config.profile.enhance.model || '无增强' }} + {{ config.profile.asr.model }}</span>
+        </div>
+      </div>
+      <button @click="router.push('/')" title="刷新">刷新</button>
+    </header>
+
+    <section class="card upload-card">
+      <UploadDropzone :disabled="false" @files="onFiles" />
+      <div v-if="uploads.length" class="uploads">
+        <div v-for="(u, i) in uploads" :key="i" class="upload-item">
+          <div class="spread">
+            <span class="upload-name">{{ u.name }}</span>
+            <span class="muted">
+              <template v-if="u.status === 'uploading'">上传中 {{ u.percent }}% <button class="link" @click="u.abort()">取消</button></template>
+              <template v-else-if="u.status === 'done'">上传完成</template>
+              <template v-else-if="u.status === 'aborted'">已取消</template>
+              <template v-else>失败：{{ u.error }}</template>
+            </span>
+          </div>
+          <ProgressBar v-if="u.status === 'uploading'" :percent="u.percent" />
+        </div>
+      </div>
+    </section>
+
+    <section class="card list-card">
+      <div class="spread section-head">
+        <h2>任务列表</h2>
+        <span v-if="polling.paused.value" class="muted">
+          连接中断，<button class="link" @click="polling.start()">重试</button>
+        </span>
+      </div>
+      <div v-if="loadError" class="error-banner">
+        加载失败：{{ loadError }} <button @click="refreshTasks()">重试</button>
+      </div>
+      <div v-if="loading" class="muted">加载中…</div>
+      <div v-else-if="!tasks.length" class="muted empty">暂无任务，请上传音频文件开始处理</div>
+      <div v-else class="task-list">
+        <div v-for="task in tasks" :key="task.task_id" class="task-row">
+          <div class="task-main">
+            <div class="row task-title">
+              <strong class="filename">{{ task.filename }}</strong>
+              <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
+              <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
+              <span class="muted task-time">{{ formatDateTime(task.created_at) }}</span>
+            </div>
+            <div v-if="task.status === 'running' || task.status === 'queued'" class="task-progress">
+              <ProgressBar :percent="task.overall_percent" :status="task.status" :label="`${task.overall_percent.toFixed(0)}% ${stageLabel(task.stage)} ${task.message || ''}`" />
+            </div>
+            <div v-if="(task.status === 'failed' || task.status === 'interrupted') && task.error" class="task-error">
+              {{ task.status === 'interrupted' ? '服务重启导致中断' : `失败（${stageLabel(task.error.stage)}）：${task.error.message}` }}
+            </div>
+          </div>
+          <div class="task-actions">
+            <button v-if="task.status === 'done' || task.status === 'running'" class="primary" @click="openTask(task)">
+              {{ task.status === 'done' ? '进入' : '查看进度' }}
+            </button>
+            <button v-if="task.status === 'failed' || task.status === 'interrupted'" class="primary" @click="onRetry(task.task_id)">重试</button>
+            <button v-if="task.status !== 'queued' && task.status !== 'running'" class="danger" @click="onDelete(task)">删除</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.text }}</div>
+  </div>
+</template>
+
+<style scoped>
+.header {
+  margin-bottom: 16px;
+}
+h1 {
+  margin: 0 0 4px;
+  font-size: 24px;
+}
+h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.upload-card {
+  margin-bottom: 18px;
+}
+.uploads {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.upload-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.upload-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.link {
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  padding: 0 2px;
+}
+.section-head {
+  margin-bottom: 10px;
+}
+.task-list {
+  display: flex;
+  flex-direction: column;
+}
+.task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.task-row:last-child {
+  border-bottom: none;
+}
+.task-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.task-title {
+  flex-wrap: wrap;
+}
+.filename {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-time {
+  font-size: 12px;
+}
+.task-progress {
+  margin-top: 8px;
+  max-width: 560px;
+}
+.task-error {
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 13px;
+}
+.task-actions {
+  display: flex;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.empty {
+  padding: 16px 0;
+}
+.error-banner {
+  color: #b91c1c;
+  background: #fee2e2;
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin-bottom: 10px;
+}
+</style>
