@@ -55,7 +55,28 @@ AIVlogVoice/
 - ffmpeg / ffprobe 在 PATH（`ffmpeg.bin` / `ffmpeg.ffprobe_bin` 可配置）
 - Node.js ≥ 18（构建前端）
 - NVIDIA GPU + CUDA（默认 `asr.device: cuda:0`；无 GPU 可用 `lightweight` profile 并把 device 改 `cpu`，或 `AIVLOG_FAKE_MODELS=1` 联调）
-- 首次运行会下载模型到 `data/models/`：ClearerVoice checkpoint（`FRCRN_SE_16K`、`MossFormer2_SR_48K`）与 FunASR/ModelScope 模型（`paraformer-zh`、`fsmn-vad`、`ct-punc`、`cam++`）
+
+### 模型下载
+
+模型**不需要手动下载**：首次运行任务时，`backend/pipeline/models.py` 的 `ModelCache` 会按需自动拉取到 `data/models/`（`storage.model_cache_dir`）。来源与仓库如下：
+
+| 模型（配置名） | 配置位置 | 来源仓库 | 缓存目录 |
+|---|---|---|---|
+| `FRCRN_SE_16K`（降噪/增强） | `profiles.<name>.enhance.model` | HuggingFace `alibabasglab/FRCRN_SE_16K`（`snapshot_download`） | `data/models/clearvoice/checkpoints/FRCRN_SE_16K/` |
+| `MossFormer2_SR_48K`（升采样 16k→48k） | `profiles.<name>.sr.model` | HuggingFace `alibabasglab/MossFormer2_SR_48K` | `data/models/clearvoice/checkpoints/MossFormer2_SR_48K/` |
+| `paraformer-zh`（ASR） | `profiles.<name>.asr.model` | ModelScope `iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch` | `data/models/modelscope/models/iic--speech_seaco_paraformer_large_.../snapshots/master` |
+| `fsmn-vad`（VAD） | `profiles.<name>.asr.vad_model` | ModelScope `iic/speech_fsmn_vad_zh-cn-16k-common-pytorch` | 同上（`modelscope/models/`） |
+| `ct-punc`（标点） | `profiles.<name>.asr.punc_model` | ModelScope `iic/punc_ct-transformer_cn-en-common-vocab471067-large` | 同上 |
+| `cam++`（说话人特征） | `profiles.<name>.asr.spk_model` | ModelScope `iic/speech_campplus_sv_zh-cn_16k-common` | 同上 |
+
+说明：
+- 首次真正执行任务（非 `AIVLOG_FAKE_MODELS=1`）时按需自动下载；模型在 worker 线程内懒加载，第一次任务会额外耗时。
+- ClearerVoice 模型走 HuggingFace（`huggingface_hub.snapshot_download`，`repo_id=f"alibabasglab/{model_name}"`）。若本机 `huggingface.co` 不可直连，启动前设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`（或 Windows PowerShell `$env:HF_ENDPOINT="https://hf-mirror.com"`），代码会把 checkpoint 落到 `data/models/clearvoice/checkpoints/<模型名>/`。
+- FunASR 模型默认走 ModelScope（`AutoModel(..., hub="ms")`，`modelscope` 自动下载）；缓存由 `MODELSCOPE_CACHE` 控制，默认 `<model_cache_dir>/modelscope`（即 `data/models/modelscope`）。如需改用 HuggingFace 对应仓库，可在 `AutoModel` 传 `hub="hf"`（本项目默认 `ms`，不要求）。
+- 手动预置模型的两种方式：
+  1. 直接按上表把文件放到缓存目录（ClearerVoice 需要 `last_best_checkpoint` 及其中列出的 `.pt` 权重；FunASR 需要 `snapshots/master` 下的 `config.yaml`/`model.pt` 等文件）；
+  2. 或预下载后通过环境变量指向：`MODELSCOPE_CACHE=/path/to/modelscope`、`HF_HOME=/path/to/huggingface`（`HF_HUB_CACHE` 同理）；`storage.model_cache_dir` 可改 ClearerVoice 根目录。
+- 代理/网络：`HF_ENDPOINT=https://hf-mirror.com` 仅影响 HuggingFace；ModelScope 直连即可。首次下载总量约 4.4 GB（FRCRN 154 MB + SR 2.1 GB + paraformer 953 MB + punc 1.2 GB + cam++ 28 MB + vad 4 MB），请预留磁盘空间。
 
 ## 安装
 
@@ -77,7 +98,7 @@ cd frontend && npm install
 
 说明：
 - ClearerVoice 要求 `numpy<2`，因此约束 `numpy==1.26.4`。
-- 模型缓存默认在 `data/models/`（`clearvoice/checkpoints/<模型名>` 与 `modelscope/`）；若 HuggingFace 直连不可达，启动前设置 `HF_ENDPOINT=https://hf-mirror.com`。也可按 `docs/design/05-deployment-and-testing.md` §1.1 用环境变量覆盖缓存目录。
+- 模型下载与缓存路径见上文「模型下载」一节；环境变量说明见「配置」与 `docs/design/05-deployment-and-testing.md` §1.1。
 
 ## 配置
 
