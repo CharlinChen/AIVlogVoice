@@ -1,0 +1,150 @@
+# ai_read_this.md
+
+> 每次开始编码/实现类任务前先读本文件；它是对接手的唯一入口，记录项目定位、文档权威层级、当前进度与不可破的约定。文档之间有冲突时按第 2 节裁决。
+
+## 1. 项目简介
+
+AIVlogVoice 是一个本地部署、单用户（无需登录）的 Vlog 音频处理 Web 工具：
+
+- 上传音频（可达 2 小时以上），每条音频自动生成一个独立工作区，原始文件与过程文件均存于后端文件夹
+- 自动执行：降噪/人声增强（ClearerVoice）→ 频谱超分（16k→48k）→ ASR（FunASR：VAD + Paraformer + CT-Punc + CAM++ 匿名说话人聚类，句子级时间轴）→ 时间轴连续化（补齐无语音/低置信片段）→ 片段切分 + 每片段响度归一 + MP3 编码（DVD 质量，分说话人目录）
+- 前端纵向展示全部片段（时间顺序，含低置信/疑似无人声片段），可按说话人筛选；行内包含播放按钮、时间轴点、说话人 ID、ASR 文本
+- 片段可手动编辑说话人 ID 与 ASR 文本；可切取降噪前的原始片段单独重跑降噪+ASR（独立编辑页面），保存回写存储
+- 全部检查完可导出 JSON（说话人 ID、ASR 文本、片段音频文件名）
+
+不在范围内：用户登录/多租户、跨任务说话人身份关联、实时流式处理、逐字对齐、背景音乐分离默认步骤。
+
+## 2. 文档权威层级
+
+```
+docs/requirements/原始需求.md    （需求，只读）        ← 最高
+docs/design/*.md                 （详细设计）
+docs/discussion/*.md             （历史讨论，不作为开发依据）
+```
+
+- `requirements/` 为外部给定原始需求，只读不改。
+- `discussion/` 是历史过程产物，**不得作为开发依据**。
+- 改设计后必须同步修改 `docs/design/` 对应文档，保持代码与设计一致。
+- 设计文档不写「变更 / 新增」之类历史措辞——交付物只有最终代码与最终设计。
+- 原始需求与讨论参考方案：`docs/requirements/原始需求.md`、`docs/discussion/vlog_audio_processing_solution.md`（技术选型出处）。
+
+## 3. 已确认决策（需求方 2026-12-20 确认）
+
+| # | 问题 | 决策 |
+|---|---|---|
+| 1 | “超分”语义 | 响度归一 + 频谱超分**都要** |
+| 2 | 导出格式 | JSON |
+| 3 | MP3 编码 | DVD 质量：`libmp3lame -q:a 4`，48 kHz |
+| 4 | 编辑重处理 | **只处理片段**：从降噪前原始音频切出该片段重新降噪（+超分）+ASR；不检查说话人，沿用原 `speaker_id`，用户可手动纠正 |
+| 5 | 前端形态 | 纵向列表，无横向时间轴轨道 |
+| 6 | 增强/超分模型 | 可配置（`configs/default.yaml` 的 profiles） |
+| 7 | 队列/存储 | 内存队列 + 每任务文件工作区，可接受；重启后未完成任务标 `interrupted` 可重试 |
+
+## 4. 当前状态
+
+**仅有需求与设计文档，尚未编写任何代码。** 设计文档已齐（`docs/design/00`~`05`），本机环境已核实：
+
+- Python 3.12.13（`.venv` 存在，但尚未安装依赖，`pyproject.toml` 的 `dependencies` 为空）
+- ffmpeg / ffprobe 8.1.1 在 PATH 可用
+- GPU：NVIDIA GeForce RTX 4060 Laptop GPU，8188 MiB（8GB 显存，需注意模型按阶段加载/释放）
+
+### 设计文档索引
+
+| 文件 | 内容 |
+|---|---|
+| `docs/design/00-overview.md` | 目标与边界、需求→模块映射、总架构、模块清单、数据流、设计原则 |
+| `docs/design/01-audio-pipeline.md` | 8 阶段管线：预处理、分段偏移合并、增强、频谱超分、响度归一、ASR 归一化、连续时间轴、切分/MP3、片段重处理、资源预估 |
+| `docs/design/02-backend-framework.md` | FastAPI 模块、`configs/default.yaml` 全量配置、工作区目录与原子写、任务队列状态机、进度、API 契约、编辑/重处理事务、安全校验、测试钩子 |
+| `docs/design/03-frontend.md` | 三条路由、上传页、工作区纵向片段列表、说话人筛选、独立编辑页、组件清单、错误处理、需求逐条对照 |
+| `docs/design/04-data-model-and-export.md` | 数据模型（Segment/Speaker/Result）、连续性不变量、`result.json`/`task.json`/`progress.json`/`operations`/`manifest`、导出 JSON 契约 |
+| `docs/design/05-deployment-and-testing.md` | 环境依赖、演示安全、启动方式、单元测试矩阵、真实模型验证计划、验收对照表、风险缓解 |
+
+### 计划中的目录结构（尚未创建）
+
+```
+AIVlogVoice/
+├── backend/
+│   ├── main.py                  ← FastAPI 入口（启动 worker、注册路由、静态托管）
+│   ├── config.py                ← YAML + 环境变量配置加载
+│   ├── api/                     ← tasks.py / segments.py / operations.py
+│   ├── services/                ← workspace.py / task_queue.py / progress.py / export.py / cleanup.py
+│   ├── pipeline/                ← preprocess / models / enhance / super_resolution / asr /
+│   │                              contiguity / loudness / splitter / reprocess / offsets / main_runner
+│   ├── processor/worker.py      ← job 分发（MainJob / SegmentReprocessJob）
+│   └── models/schemas.py        ← Pydantic 请求/响应与内部模型
+├── frontend/                    ← Vue 3 + Vite + TypeScript SPA
+├── configs/default.yaml         ← 默认配置（模型 profile、阈值、编码参数）
+├── configs/                     ← 可扩展 profile 配置
+├── data/                        ← 运行期数据（workspaces/tmp/logs），不入库
+├── tests/                       ← pytest 单元/接口测试 + fakes（AIVLOG_FAKE_MODELS=1）
+├── docs/                        ← requirements/ design/ discussion/
+├── ai_read_this.md
+└── pyproject.toml
+```
+
+## 5. 关键设计约定（编码时不可违背）
+
+1. **原始音频只读**：`original/` 永不覆盖，中间产物与片段都是派生文件。
+2. **时间轴以原始音频毫秒为准**：所有分段推理偏移在合并时加回（统一走 `offsets.py`，禁止业务层手写加法）。
+3. **`result.json` 为单一事实来源**：schema 版本化（当前 `schema_version: 1`）；全部写 JSON 走临时文件 + `os.replace` 原子写；编辑/重处理在工作区锁内串行。
+4. **连续时间轴不变量**：`segments[i+1].start_ms == segments[i].end_ms`、首段 `start_ms == 0`、末段 `end_ms == audio_duration_ms`、`start < end`、按时间升序；间隙补 `non_speech`，低置信标 `low_confidence`。
+5. **模型/参数全部配置化**：增强模型名、超分模型名/开关、ASR 组合、阈值、编码参数、块大小全部走配置，不硬编码（超分模型名以实际安装的 ClearerVoice 版本为准，配置化规避选型不确定）。
+6. **工作区/路径安全**：`Workspace.resolve()` realpath 必须位于工作区根内；`task_id/segment_id/speaker_id/导出文件名` 走白名单正则；ffmpeg 用参数数组不用 shell。
+7. **进度模型**：阶段 + 阶段内进度 → `overall_percent`；`progress.json` 节流写入（≤0.5s 一次），HTTP 优先读内存进度。
+8. **片段重处理**：不跑说话人聚类；先写临时 mp3 再 `os.replace` 替换；失败保持原 segment 与旧 mp3 不变；边界可微调（外扩上限 `reprocess.max_expand_ms` 默认 5000ms）并做连续性修补，不变量校验失败整体回滚。
+9. **音频片段目录**：`output/speakers/<speaker_id>/<segment_id>.mp3`；`speaker_id == null` 放 `output/non_speech/<segment_id>.mp3`。
+10. **导出 JSON**：按时间顺序包含全部片段（含 `low_confidence`/`non_speech`），字段含 `speaker_id`、`text`、`audio_file`（basename）；只含元数据不打包音频；导出为当时 `result.json` 的快照。
+11. **演示安全**：无登录；默认绑定 `127.0.0.1`；上传大小限制 `max_upload_mb`、磁盘阈值 `disk_min_free_gb`、文件名清洗。
+
+## 6. 常用命令（实现后生效）
+
+> 依赖用 `uv` 管理（`uv pip install --python .venv/Scripts/python.exe -e .`）；本机如 `.venv` 可用也可直接 `.venv/Scripts/python`。运行后端前确保 ffmpeg 在 PATH。
+
+```bash
+# 安装依赖（.venv）
+uv pip install --python .venv/Scripts/python.exe -e .
+
+# 后端开发
+.venv/Scripts/python -m uvicorn backend.main:app --reload --port 8000
+# 前端开发
+cd frontend && npm run dev          # Vite 5173，proxy /api -> 127.0.0.1:8000
+# 前端构建 + 单进程演示部署
+cd frontend && npm run build
+.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+# 测试
+.venv/Scripts/python -m pytest tests/ -v
+# 无 GPU/模型联调
+AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 8000
+```
+
+- 配置文件只提供模板（如 `.env.example`），真实 `.env` 不入库、不读取；模型缓存路径等本机路径写入本地环境变量。
+- 日志调试：支持 `AIVLOG_LOG_LEVEL=DEBUG` 输出分块/模型阶段细节，默认 INFO；worker 日志带 `task_id`/`op_id`、阶段名便于排查（见 `02-backend-framework.md` §9）。
+
+环境变量：`AIVLOG_CONFIG`（配置文件路径，默认 `configs/default.yaml`）、`AIVLOG_DATA_DIR`（数据根目录）、`AIVLOG_FAKE_MODELS=1`（假模型，用于测试/联调）、`AIVLOG_LOG_LEVEL`。
+
+## 7. 编码注意事项
+
+- **.env 安全**：`.env` 里可能有 API key / 凭证，禁止直接读取此文件，只读 `.env.example` 模板替代；密钥只走环境变量，不在代码中硬编码、不在日志/回复中回显。（本机已有 `.venv`，以 `pyproject.toml` + `uv` 管理依赖）
+- 任何项目开始前必须向用户确认理解是否出现偏差；用户提需求后先复述、再阐述现状、最后说明理解与可能的困难。
+- 当用户质疑功能、代码、BUG 时，可能是需求和用户理解不一致，因此和用户讨论时先抛出这个问题是在哪个需求下的。
+- 文件命名**禁止**出现 `phaseX`（如 `phase2`、`phase_2`）等阶段性标识。文件名应反映功能含义，而非开发阶段。
+- 任何代码修改前，先说明改哪里、怎么改、为什么，经人类同意后再动手；不要擅自修改未确认的方案。
+- 在实施过程中如果遇到设计上没有提到的问题，需要立即停下来和人类商议，不要私自决定方案（尤其涉及目录组织、接口设计、技术选型、命名约定等结构性决策）。
+- 在实施过程中，如果修改了设计，需要同步修改 `docs/design/` 下的文件，时刻保持代码和设计一致。改动设计后设计文档里不写「变更」「新增」这类历史措辞——交付物只有最终代码与最终设计。
+- 当单元测试失败时，需要率先检查是不是功能代码的问题、需求理解是不是有偏差，而不是去改测试用例的代码。
+- 代码改动超过 200 行时（提示词和文档改动不算代码）需要创建子任务做 code review；返回的 review 结果需确认是否真为 BUG，确认 BUG 时先看 `docs/` 设计是否有漏洞，有则向人类确认。
+- 代码改动超过 300 行时，还需要额外创建子任务审核代码结构是否合理（功能模块划分是否重叠、有无死代码等代码结构问题）；子任务不依赖上下文。
+- 派子智能体（Agent）审核/调研时若报 `503 No available channel for model ...`：是 `~/.claude/settings.json` 的 `CLAUDE_CODE_SUBAGENT_MODEL` 残留指向已删的模型通道，派 Agent 时显式传 `model: "fable"` 绕过。（其他可用模型：Opus -> deepseek-flash、Haiku -> glm-3.5-flash）
+- 查 BUG 时考虑加日志让用户复现，而不是瞎猜代码漏洞。
+- 实施过程中可以参考 `docs/discussion/` 下的讨论方案（如 `vlog_audio_processing_solution.md` 的技术选型、模型调用示例），但讨论方案是历史过程产物，与 `docs/requirements/原始需求.md` 或 `docs/design/` 有差异时以需求与 design 为准；遇到差异需与人类确认。
+- `docs/design/` 是开发设计文档，但可能不够细、有遗漏，务必先读 `docs/requirements/原始需求.md` 与 `docs/design/00-overview.md`，并按其索引阅读相关主题文档；前端与后端对接以 `docs/design/02-backend-framework.md` §6（API 契约）和 `docs/design/04-data-model-and-export.md`（数据模型与导出 schema）为准，这两份比其它文档更具体，务必阅读。
+- 代码编写过程中如果发现设计文档细节需要补充，反过来补充 `docs/design/` 对应文档；交付新功能后同步更新本文件（目录结构、进度、约定）。
+- 修复代码的过程中，如果出现较大的设计变动或结构调整，可考虑直接重写文件。
+- 代码中禁止使用无关紧要的 Unicode emoji characters。
+
+## 8. 接入开发前要做的第一件事
+
+1. 读本文件 → 读 `docs/requirements/原始需求.md` → 读 `docs/design/00-overview.md` 及相关主题文档
+2. 补齐依赖（`pyproject.toml` 目前 `dependencies = []`），安装 ClearerVoice / FunASR / torch(CUDA) / fastapi 等
+3. 按 `docs/design/00-overview.md` §5 模块清单与 `docs/design/05-deployment-and-testing.md` §4 测试计划实现；实现中若遇到设计未覆盖的问题，立即停下来与人类商议，不要自行决定
+4. 修改设计时同步改 `docs/design/`；交付新功能后同步更新本文件（目录结构、进度、约定）
