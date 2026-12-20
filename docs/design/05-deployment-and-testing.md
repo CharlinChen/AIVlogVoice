@@ -107,7 +107,7 @@ configs/default.yaml  # 入库
 
 测试用 `AIVLOG_FAKE_MODELS=1` 与小型合成音频（ffmpeg 生成正弦/静音/噪声 wav），不依赖 GPU。
 
-当前实现已覆盖的测试文件（`tests/`，45 项全部通过）：`test_offsets.py`、`test_contiguity.py`（含 normalize）、`test_loudness.py`、`test_export.py`、`test_workspace.py`、`test_speaker_cluster.py`（分块聚类）、`test_api.py`（上传/管线/列表/详情/播放 Range/PATCH 与文件移动/重处理/边界修改连续性/导出/删除/重试/路径穿越/说话人管理）。前端以 `npm run build`（`vue-tsc` + `vite`）校验类型与打包。
+当前实现已覆盖的测试文件（`tests/`，53 项全部通过）：`test_offsets.py`、`test_contiguity.py`（含 normalize）、`test_loudness.py`、`test_export.py`、`test_workspace.py`、`test_speaker_cluster.py`（分块聚类）、`test_boundary_refine.py`（句内拆句 + 边界吸附）、`test_api.py`（上传/管线/列表/详情/播放 Range/PATCH 与文件移动/重处理/边界修改连续性/导出/删除/重试/路径穿越/说话人管理）。前端以 `npm run build`（`vue-tsc` + `vite`）校验类型与打包。
 
 实现补充说明（与设计 §4 相关）：
 - `AIVLOG_FAKE_MODELS=1` 的假模型：增强/超分为音频拷贝或重采样，ASR 生成周期性确定性 `sentence_info`（含两个说话人与间隙），VAD 返回该周期语音区间；模型缓存命中路径仍走真实 `ModelCache` 接口。

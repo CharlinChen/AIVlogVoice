@@ -47,7 +47,7 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 - 依赖已装入 `.venv`：`torch==2.11.0+cu128`、`torchaudio==2.11.0+cu128`、`torchvision==0.26.0+cu128`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi`/`uvicorn`/`pydantic` 等（见 `pyproject.toml`，版本依据参考仓库 `ClearerVoice-Studio` 与 `FunASR` 的依赖声明）。
 - 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（本地克隆，已加入 `.gitignore`）。
 - 模型缓存：`data/models/clearvoice/checkpoints/{FRCRN_SE_16K,MossFormer2_SR_48K}`、`data/models/modelscope/models/`（paraformer-zh/fsmn-vad/ct-punc/cam++）；`huggingface.co` 直连不可达时用 `HF_ENDPOINT=https://hf-mirror.com`。
-- 测试：`tests/` 共 45 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过。
+- 测试：`tests/` 共 53 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过。
 - 真实模型端到端已实测：上传 → 预处理 → FRCRN_SE_16K 增强（16k）→ FunASR（paraformer-zh+fsmn-vad+ct-punc+cam++ 聚类，16k）→ 连续化/拆句/边界吸附 → 逐片段 MossFormer2_SR_48K 升采样（16k→48k）+ 响度归一 + MP3 编码分说话人目录 → `result.json`；片段重处理与导出 JSON 也已在 GPU 服务上跑通。
 - 前端 `frontend/`（Vue 3 + Vite + TypeScript）已实现三条路由（上传/任务列表、工作区片段列表、片段编辑页），`npm run build` 通过并被 FastAPI 静态托管；已用浏览器实测上传、列表、播放、筛选、编辑保存、重处理、导出下载。
 - 环境：Python 3.12.13、ffmpeg/ffprobe 8.1.1、Node v24.16、RTX 4060 Laptop 8GB（CUDA 可用）。
