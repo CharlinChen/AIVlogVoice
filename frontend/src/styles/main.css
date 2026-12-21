@@ -174,6 +174,27 @@ textarea:focus {
   color: #92400e;
 }
 
+.badge.option-badge {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+.badge.moss-running {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.badge.moss-starting,
+.badge.moss-stopping {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.badge.moss-stopped {
+  background: #e5e7eb;
+  color: #4b5563;
+}
+
 .progress-track {
   height: 8px;
   background: #e5e7eb;

@@ -102,5 +102,29 @@ reprocess:
   max_expand_ms: 5000
   context_pad_ms: 0
 
+moss:                              # MOSS-ASR 方案（任务选项 asr_engine=moss 时生效，见 docs/design/06）
+  chunk_ms: 300000                 # 5 分钟分块
+  overlap_ms: 10000                # 相邻块重叠 10 s
+  reference:
+    max_sentence_ms: 10000         # 每说话人参考音频取一句完整句子（不超此长度）
+    edge_pad_ms: 100               # 参考句前后上下文余量
+    gap_ms: 3000                   # 相邻说话人参考音频之间的静音间隔
+    pad_multiple_ms: 5000          # 参考前缀总长按 5 s 倍数向上取整
+    # 参考前缀块不追加任何提示词（只用默认转写提示词）：实测模型会照常输出时间戳并把参考段按序标成 S01/S02，后处理按 ref_total_ms 丢弃；长指令反而会丢时间戳格式
+    prompt_suffix: ""
+  vllm:
+    base_url: http://127.0.0.1:8898
+    served_model_name: moss-transcribe-diarize
+    model_dir: ./data/models/moss-transcribe-diarize
+    max_model_len: 16384
+    gpu_memory_utilization: 0.55
+    max_num_seqs: 1
+    audio_limit_samples: 160000
+    max_completion_tokens: 8192
+    request_timeout_s: 600
+    startup_timeout_s: 300
+    bin: null                      # vllm 可执行文件；null 时用 <venv>/Scripts/vllm.exe（Windows）/bin/vllm
+    cudart_path: null              # Windows VLLM_CUDART_SO_PATH；null 时自动查找 site-packages 下的 cudart64_13.dll
+
 queue:
   max_pending_jobs: 64

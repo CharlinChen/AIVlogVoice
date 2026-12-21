@@ -11,8 +11,9 @@ dependencies = [
     "clearvoice==0.1.2",
     "funasr==1.4.29",
     "modelscope==1.40.3",
-    "torch==2.11.0",
-    "torchaudio==2.11.0",
+    "torch==2.14.1",
+    "torchaudio==2.11.1",
+    "transformers==5.25.1",
     "numpy==1.26.4",
     "soundfile==0.12.1",
 ]
@@ -25,3 +26,10 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]

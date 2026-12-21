@@ -51,8 +51,9 @@ class SrConfigSnapshot(BaseModel):
 
 
 class AsrConfigSnapshot(BaseModel):
+    engine: str = "funasr"
     model: str
-    device: str
+    device: str = "cuda:0"
     input_source: str
     spk_mode: str
 
@@ -106,6 +107,7 @@ class TaskMeta(BaseModel):
     source_path: str
     status: TaskStatus = "queued"
     duration_ms: Optional[int] = None
+    options: dict[str, Any] = Field(default_factory=dict)
     created_at: float
     updated_at: float
     events: list[TaskEvent] = Field(default_factory=list)

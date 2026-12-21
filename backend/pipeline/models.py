@@ -137,6 +137,43 @@ def fake_vad_regions(wav_path: Path) -> list[tuple[int, int]]:
     return [(i["start"], i["end"]) for i in items]
 
 
+def fake_moss_segments(
+    *,
+    chunk_audio_ms: int,
+    chunk_start_ms: int,
+    ref_total_ms: int = 0,
+    ref_count: int = 0,
+) -> list[dict[str, Any]]:
+    """Deterministic MOSS-like response for one chunk (times relative to the sent audio).
+
+    Repeats an 8 s cycle with S01/S02; when a reference prefix is present the
+    labels still use S01/S02 (the caller maps them to the reference speakers).
+    """
+    out: list[dict[str, Any]] = []
+    cycle = 8000
+    texts = ["今天我们来测试这款设备。", "看起来声音效果不错。"]
+    bounds = [(200, 2200), (3200, 5400)]
+    local = 0
+    idx = 0
+    while local < chunk_audio_ms:
+        for j, (s, e) in enumerate(bounds):
+            start = local + s
+            end = min(local + e, chunk_audio_ms)
+            if end - start < 150:
+                continue
+            out.append(
+                {
+                    "start": round((start + ref_total_ms) / 1000.0, 3),
+                    "end": round((end + ref_total_ms) / 1000.0, 3),
+                    "text": texts[(idx + j) % len(texts)],
+                    "speaker": "S01" if j == 0 else "S02",
+                }
+            )
+        local += cycle
+        idx += 1
+    return out
+
+
 # ---------------------------------------------------------------- real adapters
 
 

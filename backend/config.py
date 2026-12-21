@@ -74,6 +74,11 @@ class Config:
         return self.section("reprocess")
 
     @property
+    def moss(self) -> dict[str, Any]:
+        value = self._data.get("moss")
+        return value if isinstance(value, dict) else {}
+
+    @property
     def queue(self) -> dict[str, Any]:
         return self.section("queue")
 

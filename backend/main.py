@@ -16,9 +16,11 @@ from backend.api import tasks as tasks_api
 from backend.api import speakers as speakers_api
 from backend.api import operations as operations_api
 from backend.api import segments as segments_api
+from backend.api import moss as moss_api
 from backend.config import Config, PROJECT_ROOT, ensure_runtime_dirs, load_config, setup_model_env
 from backend.pipeline.models import ModelCache
 from backend.services.task_queue import TaskQueue, repair_on_startup
+from backend.services.vllm_server import get_vllm_manager
 from backend.services.workspace import WorkspaceError, WorkspaceManager
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             logger.info("repaired %d interrupted task(s) on startup", repaired)
         tq = TaskQueue(cfg, manager, models)
         app.state.aivlog = tasks_api.AppState(cfg, manager, models, tq)
+        get_vllm_manager(cfg)  # reconcile any server left by a previous backend process
         tq.start()
         logger.info("AIVlogVoice started (data_dir=%s fake_models=%s)", cfg.data_dir, cfg.fake_models)
         try:
@@ -83,6 +86,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         finally:
             tq.stop()
             models.release_all()
+            try:
+                mgr = get_vllm_manager(cfg)
+                if mgr.status().get("state") != "stopped":
+                    mgr.stop(timeout=10.0)
+            except Exception:  # noqa: BLE001
+                logger.warning("failed to stop vLLM server on shutdown", exc_info=True)
 
     app = FastAPI(title="AIVlogVoice", version="0.1.0", lifespan=lifespan)
 
@@ -90,6 +99,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.include_router(speakers_api.router)
     app.include_router(segments_api.router)
     app.include_router(operations_api.router)
+    app.include_router(moss_api.router)
 
     # ---------------- exception handlers ----------------
     @app.exception_handler(WorkspaceError)

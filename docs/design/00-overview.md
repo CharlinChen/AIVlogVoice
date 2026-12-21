@@ -30,6 +30,7 @@ AIVlogVoice 是一个本地部署、单用户（无需登录）的 Vlog 音频�
 | I9 导出 JSON | `services/export.py` | `04-data-model-and-export.md` §4 |
 | F4 演示安全 | `config.py`、`api` 中间件 | `05-deployment-and-testing.md` §2 |
 | 可配置模型 | `config.py`、`configs/*.yaml` | `02-backend-framework.md` §6 |
+| F3 任务级选项：预处理开关、ASR 方案二选一（VAD+ASR / MOSS） | `api/tasks.py`、`pipeline/moss_asr.py`、`pipeline/main_runner.py`、`services/vllm_server.py` | `06-moss-asr.md` |
 
 ## 3. 系统架构
 
@@ -152,3 +153,4 @@ data/                     运行期数据（工作区、上传临时目录），
 | `03-frontend.md` | 前端页面、组件、交互、API 对接 |
 | `04-data-model-and-export.md` | 内部数据模型、`result.json`、导出 JSON schema |
 | `05-deployment-and-testing.md` | 环境依赖、部署、演示安全、测试与验证计划 |
+| `06-moss-asr.md` | 任务级选项（预处理开关 / ASR 方案二选一）与 MOSS-ASR 方案（分块、参考音频、提示词、vLLM 生命周期） |

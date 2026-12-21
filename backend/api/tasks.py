@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, File, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from backend.api.deps import (
@@ -18,7 +18,9 @@ from backend.api.deps import (
     get_workspace,
     sanitize_upload_filename,
 )
+from backend.pipeline.options import InvalidOption, parse_upload_options
 from backend.services.export import export_task
+from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
     Workspace,
     WorkspaceError,
@@ -49,6 +51,7 @@ def _task_summary(state: AppState, ws: Workspace) -> dict[str, Any] | None:
         "overall_percent": progress.get("overall_percent", 0.0),
         "message": progress.get("message", ""),
         "error": progress.get("error"),
+        "options": dict(task.get("options") or {}),
         "created_at": task.get("created_at", 0.0),
         "updated_at": task.get("updated_at", 0.0),
     }
@@ -82,6 +85,7 @@ def _task_detail(state: AppState, ws: Workspace) -> dict[str, Any]:
         "overall_percent": summary.get("overall_percent", 0.0),
         "message": summary.get("message", ""),
         "error": summary.get("error"),
+        "options": summary.get("options") or {},
         "created_at": summary.get("created_at", 0.0),
         "updated_at": summary.get("updated_at", 0.0),
         "operations": ops,
@@ -89,9 +93,25 @@ def _task_detail(state: AppState, ws: Workspace) -> dict[str, Any]:
 
 
 @router.post("/tasks", status_code=201)
-async def upload_task(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_task(
+    request: Request,
+    file: UploadFile = File(...),
+    enhance: str | None = Form(default=None),
+    asr_engine: str | None = Form(default=None),
+) -> dict[str, Any]:
     state = get_state(request)
     cfg = state.cfg
+    # task-level options (docs/design/06 §1)
+    try:
+        options = parse_upload_options(
+            cfg.profile(), enhance_raw=enhance, asr_engine_raw=asr_engine
+        )
+    except InvalidOption as exc:
+        raise api_error(400, "invalid_option", str(exc)) from exc
+    if options["asr_engine"] == "moss":
+        ok, reason = moss_available(cfg)
+        if not ok:
+            raise api_error(400, "moss_unavailable", reason)
     # disk space check
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cfg.upload_tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -126,6 +146,7 @@ async def upload_task(request: Request, file: UploadFile = File(...)) -> dict[st
             "source_path": f"original/{filename}",
             "status": "queued",
             "duration_ms": None,
+            "options": options,
             "created_at": now,
             "updated_at": now,
             "events": [{"time": now, "stage": "upload", "event": "uploaded", "detail": filename}],
@@ -286,7 +307,15 @@ def download_export(request: Request, task_id: str, filename: str):
 @router.get("/config")
 def get_public_config(request: Request) -> dict[str, Any]:
     state = get_state(request)
-    return state.cfg.public_config()
+    data = state.cfg.public_config()
+    ok, reason = moss_available(state.cfg)
+    data["moss"] = {
+        "available": ok,
+        "unavailable_reason": None if ok else reason,
+        "chunk_ms": int(state.cfg.moss.get("chunk_ms", 300000)),
+        "overlap_ms": int(state.cfg.moss.get("overlap_ms", 10000)),
+    }
+    return data
 
 
 # ---------------- helpers ----------------

@@ -5,6 +5,8 @@
 
 ## 1. 管线总览
 
+> 任务级选项：`enhance`（预处理/降噪开关）与 `asr_engine`（`funasr` = 本文 VAD+ASR 方案 / `moss` = MOSS-ASR 方案）见 `06-moss-asr.md` §1。`enhance=false` 时跳过 Stage 2，后续使用 `audio_original_16k.wav`；`asr_engine=moss` 时 Stage 3 改用 MOSS-ASR（06 §2），Stage 4 之后（归一化/连续化/切分/编码/导出）共用。
+
 ```text
 原始音频（original/，任何 ffmpeg 可读格式）
   │
@@ -13,11 +15,11 @@
   ├─ 保留原始文件（不改动）
   └─ 生成 work/audio_original_16k.wav（单声道 16k PCM s16le）
   │
-  ▼ Stage 2 enhance（降噪 / 人声增强，ClearerVoice）
+  ▼ Stage 2 enhance（降噪 / 人声增强，ClearerVoice；任务选项 enhance=false 时跳过）
   └─ work/audio_enhanced_16k.wav（采样率由模型决定，已记录）
   │
-  ▼ Stage 3 asr（FunASR: VAD + ASR + 标点 + CAM++ 聚类）
-  └─ 原始句子列表（text, start_ms, end_ms, spk，含 token 级时间戳）
+  ▼ Stage 3 asr（ASR 方案二选一：asr_engine=funasr 或 moss）
+  └─ 原始句子列表（text, start_ms, end_ms, speaker_id；FunASR 方案另含 spk/置信度）
   │
   ▼ Stage 4 normalize
   └─ 归一化 Segment 列表（时间回到原时间轴、单位 ms、字段兼容、非法过滤）
@@ -135,6 +137,8 @@ enhancer.write(output, output_path=chunk_out)
 
 ## 7. ASR（asr.py）
 
+ASR 方案由任务选项 `asr_engine` 决定：`funasr` 为本文 §7 的 FunASR VAD+ASR 方案；`moss` 为 `06-moss-asr.md` §2 的 MOSS-ASR 方案（5 分钟分块 + 参考音频跨块说话人对齐 + vLLM 服务）。两方案输出同一份归一化句子结构（§8.1）。
+
 ### 7.1 FunASR 调用
 
 ```python
@@ -187,6 +191,8 @@ results = model.generate(
 5. `segment_id` 暂不赋值（按时间排序后统一生成），保留原序号用于调试。
 
 ### 8.2 连续时间轴（Stage 6）
+
+> MOSS-ASR 方案（`asr_engine=moss`）以 MOSS 切分为准：不做 §8.2 的 bridge_gap 桥接（`bridge_gap_ms`）、§7 句内拆句与 §8.3 边界声学吸附（`boundary_refine_enabled`）；仅按本节的间隙规则补 `non_speech` 并保证连续时间轴不变量（详见 `06-moss-asr.md` §2.4、§2.5）。`asr_engine=funasr` 时本节规则不变。
 
 目标：Segment 列表满足以下不变量——
 
@@ -275,8 +281,8 @@ ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 
 1. **切片**：从 `original/<源文件>` 切出 `[start_ms, end_ms]` 到 `work/raw_segments/<segment_id>_orig.wav`（保留原始多声道/采样率）。可按配置向前后扩展 `reprocess.context_pad_ms`（默认 0）以给增强模型上下文，但输出/时间戳只取目标区间。
 2. **转 16k**：生成单声道 16k WAV（ASR/增强输入）。
-3. **增强**（§4 模型，单段直接推理）：**仅对说话人片段**（有 `speaker_id` 或文本非空/被判为 speech）执行；背景/非说话人片段（`non_speech`、无说话人的片段）跳过增强，直接对 16k 原始切片做 ASR。若 `enhance.enabled=false` 跳过。
-4. **ASR**：**不运行说话人聚类**（不检查说话人、不改变聚类），沿用该片段原 `speaker_id`；调用 FunASR 时可不传 `spk_model`（仅 VAD+ASR+标点），用增强后（或跳过后原始）16k 单段音频识别，取文本与置信度；若识别出多个句子，文本按标点空格拼接，时间范围不超出原片段（取最早 start 与最晚 end 合并为一句）。
+3. **增强**（§4 模型，单段直接推理）：**仅对说话人片段**（有 `speaker_id` 或文本非空/被判为 speech）执行；背景/非说话人片段（`non_speech`、无说话人的片段）跳过增强，直接对 16k 原始切片做 ASR。若 `enhance.enabled=false` 或任务选项 `enhance=false` 跳过。
+4. **ASR**：**不运行说话人聚类**（不检查说话人、不改变聚类），沿用该片段原 `speaker_id`；调用 FunASR 时可不传 `spk_model`（仅 VAD+ASR+标点），用增强后（或跳过后原始）16k 单段音频识别，取文本与置信度；若识别出多个句子，文本按标点空格拼接，时间范围不超出原片段（取最早 start 与最晚 end 合并为一句）。任务选项 `asr_engine=moss` 时改走 MOSS-ASR（见 `06-moss-asr.md` §4）。
 5. **升采样 + 响度归一 + MP3 编码**：按 §5/§6/§9.2 对该片段 16k 结果逐片段升采样 48k、响度归一、编码 mp3，覆盖原 `audio_file`（原子替换：写临时文件后 `os.replace`）。
 6. **回写**：更新该 segment 的 `text`、`confidence`、`kind`（文本非空→`speech`；空且低置信→`low_confidence`/`non_speech` 判定规则见 §8）、`gain_db`、`reprocessed=true`、`reprocessed_at`、`audio_file`；`speaker_id` 默认保持原值（用户可在编辑页同时修改，随保存提交）。边界未变化时 `start_ms/end_ms` 不变。
 7. **边界变化处理**：若用户修改了 `start_ms/end_ms`，重处理成功后将该片段边界更新为新值并修补相邻段以保持连续性不变量：新边界覆盖到的邻居片段被裁剪或删除，新边界未覆盖的残余时间范围生成或调整相邻 `non_speech` 片段（沿用原 `segment_id` 的部分节点，新增节点按时间顺序重排 `segment_id` 的序号并同步重命名/移动其 mp3 文件；受影响的邻居若只是被裁剪则保留其 `segment_id`）。`result.json` 校验不变量通过后才原子写入，否则整个操作回滚为失败。
@@ -293,6 +299,7 @@ ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 | enhance | 是 | 分块推理，主要耗时 | 显存取决于模型 |
 | asr | 是 | 主要耗时（VAD+ASR+聚类） | `batch_size_s` 调显存 |
 | split | 是（逐片段 SR） | 逐片段升采样与编码 | 每片段 MossFormer2_SR_48K（~0.3s/片段，模型缓存后）；`sr.enabled=false` 时纯 ffmpeg 可并发 |
+| asr（moss） | 是（vLLM 常驻子进程） | 5 分钟分块逐块推理（10s 重叠） | 实测 5 分钟块 ~8~10s（RTX 4060 8GB），见 06 §2 |
 
 - 模型驻留策略：worker 内 LRU 缓存（默认保留最近使用的 2 个 ClearerVoice 模型 + FunASR pipeline）；切换模型时释放旧模型 `torch.cuda.empty_cache()`。主流程模型使用顺序固定为 enhance → asr → split（逐片段 SR），同一任务内尽量减少切换。
 - 大文件落盘：所有阶段产物写磁盘，不整段常驻内存。

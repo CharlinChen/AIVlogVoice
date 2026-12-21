@@ -1,0 +1,112 @@
+# 06 MOSS-ASR 方案与任务选项
+
+## 1. 任务级选项
+
+每条任务有两个任务级选项，上传时由前端指定，随任务保存（`task.json.options`）：
+
+| 键 | 取值 | 默认 | 说明 |
+|---|---|---|---|
+| `enhance` | `true` / `false` | `profiles.<name>.enhance.enabled` | 预处理（降噪/人声增强）是否执行。`false` 时跳过 `enhance` 阶段，ASR 与切分直接使用 `work/audio_original_16k.wav` |
+| `asr_engine` | `funasr` / `moss` | `funasr` | ASR 方案：`funasr` = VAD+ASR（FunASR `paraformer-zh`+`fsmn-vad`+`ct-punc`+`cam++`，见 01 §7）；`moss` = MOSS-Transcribe-Diarize（本文 §2） |
+
+- 生效规则：`effective_enhance = options.enhance && profile.enhance.enabled`（profile 关闭增强时无论选项如何都不执行）。
+- 选项只影响新任务；任务创建后不可修改（重试/续跑沿用创建时的选项）。
+- 两种 ASR 方案输出同一份 `work/asr_raw.json` 结构与同一套 `segments` 契约（`start_ms/end_ms/speaker_id/text/confidence`），下游 contiguity / split / finalize / 编辑 / 重处理 / 导出全部复用（§2.5）。
+- 阶段产物指纹（`manifest.json`）与 `result.json.pipeline_config` 包含选项（`enhance.enabled` 为生效值、`asr.engine`），选项不同不会错误复用旧阶段产物。
+
+## 2. MOSS-ASR（asr_engine = moss）
+
+### 2.1 输入
+
+- ASR 输入音频：有效增强开启时用 `work/audio_enhanced.wav`，否则 `work/audio_original_16k.wav`；统一转成 16 kHz 单声道 PCM（`work/moss/audio_moss_16k.wav`）。MOSS 接收 16 kHz 单声道 WAV。
+- 增强勾选时使用降噪后音频，未勾选时使用原始音频。
+
+### 2.2 分块
+
+- 配置：`moss.chunk_ms`（默认 `300000`，5 分钟）、`moss.overlap_ms`（默认 `10000`，10 秒）。
+- 分块规则（覆盖 `[0, duration_ms]`，相邻块重叠 `overlap_ms`）：
+  1. 第 0 块 `[0, min(chunk_ms, D))`。
+  2. 若块尾到 `D` 的剩余长度 `<= overlap_ms`，把块尾延长到 `D` 并结束（吸收过短尾巴）。
+  3. 否则下一块起点 = 下一块起点 = 上一块终点 − `overlap_ms`，终点 = min(起点 + `chunk_ms`, D)，重复。
+  - `D <= chunk_ms` 时只有一块（无参考音频、无重叠合并）。
+  - 示例：`D = 600 s` → `[0, 300 s]`、`[290 s, 600 s]`（重叠 `[290, 300]` = 10 s）。
+- 每块合成一个 16 kHz 单声道 WAV：参考音频前缀（§2.3）+ 该块音频（取自 `audio_moss_16k.wav` 的 `[start_ms, end_ms)`）。
+
+### 2.3 参考音频（跨块说话人一致）
+
+MOSS 一次只能接收一段音频（单 prompt 单 audio），跨块说话人编号通过「上一块选出的参考音频拼在下一块开头 + 提示词指定编号」对齐。
+
+- 参考音频来源：第 k 块转写完成后，立即按该块结果里每个全局说话人，从输入音频中切出其**一句完整句子**（该句的 `start_ms..end_ms`）作为参考音频：
+  - 选句规则：取该说话人在本块的完整句子（`text` 非空）；优先时长最长且 `<= moss.reference.max_sentence_ms`（默认 10000 ms）的一句；若都超过，取最短一句。切取时按句边界叮齐（`start_ms` 向前、`end_ms` 向后各留 `moss.reference.edge_pad_ms`（默认 100 ms）上下文，不超过音频范围）。
+  - 每个全局说话人只保存一份参考音频（首次出现时选定后不再替换）；存 `work/moss/refs/<speaker_id>.wav`；来源句与时长记 `work/moss/refs/meta.json`。
+- 参考音频前缀（第 k ≥ 1 块）：
+  - 按全局说话人顺序（`speaker_0, speaker_1, …`）拼接：每个说话人的参考句后跟 `moss.reference.gap_ms`（默认 3000 ms）静音（最后一个参考句后同样带这段静音）；即相邻说话人的参考音频之间间隔 3 s 静音。
+  - 总时长向上取整到 `moss.reference.pad_multiple_ms`（默认 5000 ms）的倍数（不足补静音），记 `ref_total_ms`；5 秒级凑整便于时间轴换算。
+  - 前缀拼接完成后为**连续单段 WAV**（参考句 + 静音间隙 + 补齐静音），后接该块音频，送入 MOSS 的是一整段单声道 16 kHz WAV。每块的前缀总时长、参考说话人顺序记录在 `work/moss/chunk_meta.json`。
+- 第 k ≥ 1 块提示词：**只用默认转写提示词，不追加任何指令**（`moss.reference.prompt_suffix` 默认空串）：
+  - 实测模型会照常输出 `[start][Sxx]text[end]`，并把参考前缀按顺序转写、标成 S01、S02…（参考句也带编号），后续语音沿用同一编号（与全局说话人映射一致）；参考前缀的转写结果由后处理按 `ref_total_ms` 丢弃。
+  - 长指令（“沿用编号 / 不要转写 / 忽略参考”等）会让模型丢掉时间戳格式，vLLM `diarized_json` 解析返回 400 `Model output did not contain a valid diarized transcript`；因此不写“跳过”类提示词。
+  - 参考段内部产生的转写段一律丢弃：`end <= ref_total_ms` 丢弃；跨边界段（`start < ref_total_ms < end`）裁剪前缀部分、保留真实语音。
+- 全局说话人映射：
+  - 第 0 块（无参考）：MOSS 输出的 `Sxx` 按首次出现顺序映射为 `speaker_0, speaker_1, …`，并按此顺序建立参考池。
+  - 第 k ≥ 1 块（参考前缀依次覆盖前 N 个全局说话人）：MOSS 返回的 `S01..S0N` 映射到参考池第 1..N 个全局说话人；`S0(N+1)` 及以后标签视为新说话人，按首次出现顺序追加全局编号并加入参考池供后续块使用。
+  - 输出 `speaker_id` 统一为 `speaker_{i}`（与 FunASR 方案一致）。
+
+### 2.4 时间轴换算与跨块合并
+
+- 第 k 块模型返回的时间戳（秒，相对送入的合成音频）换算：`t_global_ms = chunk.start_ms + (t_ms − ref_total_ms)`（第 0 块 `ref_total_ms = 0`）。
+- 合并（按块顺序）：
+  1. 相邻块重叠窗口 `W_k = [chunk_{k+1}.start_ms, chunk_k.end_ms]`，中点 `mid_k = (chunk_{k+1}.start_ms + chunk_k.end_ms) / 2`。
+  2. 归属：`chunk_k` 只保留 `start_ms < mid_k` 的段；`chunk_{k+1}` 只保留 `start_ms >= mid_k` 的段（每段只归属一块）。
+  3. 截断修补：若 `chunk_k` 末段贴到块尾（`end_ms >= chunk_k.end_ms`，被截断），且 `chunk_{k+1}` 存在同起始（差 ≤ 500 ms）或文本为其前缀且更完整的段，则丢弃截断段、保留后一块完整段。
+  4. 相同起点（±200 ms）且文本相同的重复段去重。
+  5. 按 `start_ms` 升序（`end_ms` 次之）。
+- 合并后段落之间有间隙（静音/背景声），也可能有少量重叠；重叠在 contiguity 阶段按既有规则裁剪。**以 MOSS 切分为准**：`moss` 分支不做桥接（`bridge_gap_ms`）、句内拆句、共享边界能量吸附（`boundary_refine`）；不产生 `low_confidence`（MOSS 无置信度，`confidence = null`）。
+
+### 2.5 与 VAD+ASR 产物对齐
+
+- `work/asr_raw.json` 结构同 01 §8.1：`sentences: [{raw_id, text, start_ms, end_ms, speaker_id, confidence}]`、`vad_regions: []`。
+- contiguity：用合并后的 `sentences` 生成连续时间轴——间隙补 `non_speech`（`speaker_id=null`、`text=""`），`min_non_speech_ms` 以内的小间隙并入相邻段；连续时间轴不变量、`segment_id` 规则、`split` 切分/逐片段升采样/响度归一/MP3 编码、`finalize`、编辑、导出、`result.json` 字段全部与 VAD+ASR 方案一致。
+- `pipeline_config.asr.engine = "moss"`，`asr.model = "moss-transcribe-diarize"`。
+
+### 2.6 中间产物
+
+```text
+work/moss/
+  audio_moss_16k.wav          # MOSS 输入源（16 kHz 单声道）
+  chunks/chunk_0000.wav ...   # 送入 vLLM 的合成音频（含参考前缀）
+  responses/chunk_0000.json ...  # vLLM 原始响应（排查用）
+  refs/<speaker_id>.wav       # 参考音频（每全局说话人一句）
+  refs/meta.json              # 参考句来源/时长
+  chunk_meta.json             # 每块：start/end/ref_total_ms/参考说话人顺序/请求参数
+```
+
+合并后的归一化句子写 `work/asr_raw.json`（与 FunASR 方案同名同结构）。
+
+## 3. vLLM 服务生命周期（moss 引擎）
+
+- 配置 `moss.vllm`：`base_url`（默认 `http://127.0.0.1:8898`）、`served_model_name`（`moss-transcribe-diarize`）、`model_dir`（默认 `data/models/moss-transcribe-diarize`）、`max_model_len: 16384`、`gpu_memory_utilization: 0.55`、`max_num_seqs: 1`、`audio_limit_samples: 160000`（`--limit-mm-per-prompt '{"audio":{"count":1,"length":160000}}'`）、`request_timeout_s: 600`、`startup_timeout_s: 300`；`vllm_bin` 默认 `<sys.prefix>/Scripts/vllm.exe`（Windows）/`<sys.prefix>/bin/vllm`。
+- 启动环境：Windows 需 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`、`VLLM_CUDART_SO_PATH=<site-packages>/nvidia/cu13/bin/x86_64/cudart64_13.dll`（配置 `moss.vllm.cudart_path` 可覆盖）；子进程独立进程组启动，日志写 `data/logs/vllm.log`；`GET /health` 返回 200 为就绪。
+- 生命周期规则（`backend/services/vllm_server.py`，进程内单例 + `data/vllm_server.json` 记录 pid/base_url）：
+  1. **MOSS 任务开始执行时**：服务未运行 → 自动拉起并等待就绪；已运行 → 复用。
+  2. 任务处理完成后**不销毁**（常驻，后续 MOSS 任务复用）。
+  3. 前端「停止 vLLM 服务」按钮 → `POST /api/moss/stop` 手动销毁。
+  4. **方案切换**：开始执行 `asr_engine=funasr` 的任务时，若 vLLM 服务在运行 → 先销毁服务（释放显存）再执行 FunASR 管线（worker 串行执行，切换后的 FunASR 任务执行前完成销毁）。
+  5. 有 MOSS 任务（主流程或重处理 operation）正在运行时，`POST /api/moss/stop` 返回 409 `moss_busy`。
+  6. 后端启动时按 `data/vllm_server.json` + `/health` 对账：进程存活且健康 → running；否则清理为 stopped。
+  7. 后端退出（lifespan shutdown）时尽力停止子进程，避免孤儿进程占显存。
+- API：
+  - `GET /api/moss/status` → `{state: "stopped"|"starting"|"running"|"stopping", base_url, pid, model, error}`
+  - `POST /api/moss/stop` → 202 `{state: "stopping"}`，停止后 `state="stopped"`（终止子进程树）。
+- 8GB 显存注意：vLLM 常驻占显存时 ClearerVoice 阶段（enhance、split 的逐片段 SR）可用显存减少；`gpu_memory_utilization` 默认取 0.55 为 ClearerVoice 预留；若显存不足按既有降级路径处理（SR 失败 `sr_skipped` 回退 ffmpeg 重采样；增强单块重试后失败则任务失败）。
+
+## 4. 片段重处理（moss 引擎任务）
+
+- 编辑页重处理沿用 01 §10：切原始片段 →（任务选项 `enhance=true` 且说话人片段时增强）→ 识别 → 回写。
+- ASR 步骤：任务 `asr_engine=moss` 时送 MOSS（单段音频、默认提示词、不带参考音频；vLLM 服务未运行则自动拉起）；返回各段文本按标点/空格拼接作为该片段 `text`，`confidence=null`，`kind` 按文本是否为空判定（有文本 `speech`，空文本 `non_speech`，不产生 `low_confidence`）；沿用原 `speaker_id`（不重跑说话人识别）。
+- 显存：重处理期间不加载 FunASR；升采样 SR 的显存说明同 §3。
+
+## 5. 失败与重试
+
+- vLLM 启动失败/超时、请求失败（非 200/超时）、响应解析失败 → `asr` 阶段失败，任务 `failed`，`progress.error` 带原因（`moss_start_failed` / `moss_request_failed` / `moss_parse_failed`），保留已完成的 chunk 响应文件；`retry` 重跑 MOSS ASR 阶段（服务未起会重新拉起）。
+- 假模型模式 `AIVLOG_FAKE_MODELS=1`：MOSS 客户端替换为确定性假实现（按块生成固定分段，并按参考音频偏移与说话人映射规则处理），不启动 vLLM，用于无 GPU 测试。

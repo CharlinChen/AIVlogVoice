@@ -35,7 +35,7 @@ export interface Speaker {
 export interface PipelineConfigSnapshot {
   enhance: { enabled: boolean; model: string | null }
   sr: { enabled: boolean; model: string | null; output_sr: number | null }
-  asr: { model: string; device: string; input_source: string; spk_mode: string }
+  asr: { engine?: string; model: string; device: string; input_source: string; spk_mode: string }
   loudness: { enabled: boolean; target_lufs: number; max_gain_db: number; peak_limit_db: number }
   encode: { codec: string; lame_q: number; sample_rate: number }
 }
@@ -73,8 +73,30 @@ export interface TaskSummary {
   overall_percent: number
   message?: string
   error?: ApiErrorBody | null
+  options?: TaskOptions
   created_at: number
   updated_at: number
+}
+
+export interface TaskOptions {
+  enhance?: boolean
+  asr_engine?: AsrEngine
+}
+
+export type AsrEngine = 'funasr' | 'moss'
+
+export type MossState = 'stopped' | 'starting' | 'running' | 'stopping'
+
+export interface MossStatus {
+  state: MossState
+  base_url: string
+  pid: number | null
+  model: string
+  error: { code?: string; message?: string } | null
+  available?: boolean
+  unavailable_reason?: string | null
+  busy?: boolean
+  fake_models?: boolean
 }
 
 export interface TaskDetail extends TaskSummary {
@@ -126,6 +148,12 @@ export interface PublicConfig {
     enhance: { enabled: boolean; model: string | null }
     sr: { enabled: boolean; model: string | null; output_sr: number | null }
     asr: { device: string; model: string; vad_model?: string; punc_model?: string; spk_model?: string; spk_mode?: string; input_source: string; low_confidence_threshold: number }
+  }
+  moss?: {
+    available: boolean
+    unavailable_reason: string | null
+    chunk_ms: number
+    overlap_ms: number
   }
   pipeline: Record<string, unknown>
   loudness: Record<string, unknown>

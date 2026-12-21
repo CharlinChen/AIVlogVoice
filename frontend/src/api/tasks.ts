@@ -38,7 +38,12 @@ export function getPublicConfig(): Promise<PublicConfig> {
   return apiFetch('/api/config')
 }
 
-export function uploadTask(file: File, onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<{ task_id: string; status: string; filename: string }> {
+export function uploadTask(
+  file: File,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
+  options?: { enhance?: boolean; asrEngine?: 'funasr' | 'moss' },
+): Promise<{ task_id: string; status: string; filename: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/tasks')
@@ -65,6 +70,12 @@ export function uploadTask(file: File, onProgress?: (percent: number) => void, s
     xhr.onabort = () => reject(Object.assign(new Error('上传已取消'), { status: 0, code: 'aborted' }))
     const form = new FormData()
     form.append('file', file)
+    if (options?.enhance !== undefined) {
+      form.append('enhance', options.enhance ? 'true' : 'false')
+    }
+    if (options?.asrEngine) {
+      form.append('asr_engine', options.asrEngine)
+    }
     xhr.send(form)
   })
 }

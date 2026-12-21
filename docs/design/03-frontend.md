@@ -22,6 +22,9 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 │  │  拖拽音频文件到此处，或点击选择          │  │
 │  │  支持 wav/mp3/m4a/flac…  可处理 2h+ 长音频 │  │
 │  └────────────────────────────────────────┘  │
+│  预处理（降噪/人声增强）: [✓] 勾选后先降噪再识别   │
+│  ASR 方案:  (●) VAD+ASR（FunASR）   ( ) MOSS     │
+│  vLLM 服务: [未运行]  [停止 vLLM 服务]（MOSS 任务开始后自动拉起常驻） │
 │  [上传进度条  XX%]  （上传中）                 │
 │                                              │
 │  任务列表                                      │
@@ -35,6 +38,8 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 └──────────────────────────────────────────────┘
 ```
 
+- **任务级选项（06 §1）**：上传区下方的控件，「预处理（降噪/人声增强）」复选框（默认勾选 = `enhance: true`；取消勾选则跳过降噪，ASR 与切分用原始音频）与「ASR 方案」二选一单选（`VAD+ASR（FunASR）` / `MOSS`，默认 VAD+ASR）。随上传请求以 multipart 字段 `enhance`（`"true"|"false"`）与 `asr_engine`（`"funasr"|"moss"`）提交，写入 `task.json.options`。选项在任务完成后回显在任务行（如 `MOSS · 降噪开`）。
+- **vLLM 服务控件**：`GET /api/moss/status` 轮询（页面可见时 2s）；显示状态（`stopped` 未运行 / `starting` 启动中 / `running` 运行中 / `stopping` 停止中）。「停止 vLLM 服务」按钮 → `POST /api/moss/stop`（有任务运行时 409 `moss_busy` 则 toast 提示）。MOSS 任务开始处理后服务自动拉起并常驻；若之后选择 VAD+ASR 上传新任务，后端开始执行该任务时会自动销毁 vLLM 服务释放显存（前端状态随之刷新）。
 - 上传：`POST /api/tasks`（`XMLHttpRequest` 或 `fetch` + 上传进度事件）。上传完成立即出现在任务列表，开始 1s 轮询 `GET /api/tasks`（页面可见时轮询，隐藏时 5s）。
 - 任务行展示：文件名、时长、状态标签（排队/处理中/已完成/失败/已中断）、进度条（`overall_percent` + 阶段文字 `stage` 中文化）、失败原因（`error` + 重试按钮）、进入工作区按钮。
 - 失败/中断任务：按钮 `重试`（`POST /api/tasks/{id}/retry`）、`删除`（`DELETE /api/tasks/{id}`，确认框）。
@@ -143,9 +148,9 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 ## 5. 状态管理
 
 - 轻量：`Pinia` 或组件内 composable；无需持久化容器。
-- API 层：`src/api/client.ts` 统一封装 fetch、错误提示、超时；`src/api/tasks.ts`、`segments.ts`、`operations.ts`。
+- API 层：`src/api/client.ts` 统一封装 fetch、错误提示、超时；`src/api/tasks.ts`、`segments.ts`、`operations.ts`、`moss.ts`（`getMossStatus()` / `stopMossService()`）。
 - 轮询 composable：`usePolling(fn, intervalMs, shouldContinue)`，页面卸载停止。
-- 类型：从 04 的 JSON schema 手写 TS 接口（`src/types.ts`）：Task、TaskDetail、Result、Segment、Speaker、Operation。
+- 类型：从 04 的 JSON schema 手写 TS 接口（`src/types.ts`）：Task、TaskDetail、Result、Segment、Speaker、Operation、MossStatus（`{state, base_url, pid, model, error}`）。
 
 ## 6. 组件清单
 

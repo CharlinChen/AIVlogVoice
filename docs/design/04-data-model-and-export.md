@@ -73,11 +73,17 @@ interface Result {
   "source_path": "original/vlog_001.wav",
   "status": "running",
   "duration_ms": 7300000,
+  "options": {
+    "enhance": true,
+    "asr_engine": "funasr"
+  },
   "created_at": 1766200000.0,
   "updated_at": 1766200100.0,
   "events": []
 }
 ```
+
+- `options`：任务级选项（上传时写入，创建后不可修改）。`enhance` 布尔（预处理/降噪是否执行），`asr_engine` 为 `"funasr"` 或 `"moss"`（ASR 方案二选一，见 `06-moss-asr.md` §1）。缺省值：`enhance` 跟随 profile 的 `enhance.enabled`，`asr_engine="funasr"`。旧任务无 `options` 字段时按缺省值处理。
 
 状态枚举：`queued` / `running` / `done` / `failed` / `interrupted`。
 

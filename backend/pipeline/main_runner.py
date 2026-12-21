@@ -16,10 +16,12 @@ from backend.pipeline import (
     asr as asr_stage,
     contiguity,
     enhance as enhance_stage,
+    moss_asr,
     preprocess,
     splitter,
 )
 from backend.pipeline.errors import PipelineError
+from backend.pipeline.options import effective_enhance, resolve_task_options
 from backend.models.schemas import SCHEMA_VERSION
 from backend.pipeline.models import ModelCache
 from backend.services.progress import ProgressReporter
@@ -33,9 +35,15 @@ from backend.services.workspace import (
 logger = logging.getLogger(__name__)
 
 
-def active_stages(cfg: Config, profile: dict[str, Any]) -> list[str]:
+def active_stages(
+    cfg: Config, profile: dict[str, Any], options: dict[str, Any] | None = None
+) -> list[str]:
     stages: list[str] = ["preprocess"]
-    if profile["enhance"].get("enabled"):
+    if options is None:
+        enh_on = bool(profile["enhance"].get("enabled"))
+    else:
+        enh_on = effective_enhance(profile, options)
+    if enh_on:
         stages.append("enhance")
     stages += ["asr", "normalize+contiguity", "split", "finalize"]
     return stages
@@ -46,21 +54,29 @@ def _fingerprint(obj: Any) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _profile_snapshot(cfg: Config, profile: dict[str, Any]) -> dict[str, Any]:
+def _profile_snapshot(
+    cfg: Config, profile: dict[str, Any], state: dict[str, Any] | None = None
+) -> dict[str, Any]:
     enh = profile["enhance"]
     sr = profile["sr"]
     asr = profile["asr"]
     loud = cfg.loudness
     enc = cfg.encode
+    options = (state or {}).get("options") or {}
+    engine = str(options.get("asr_engine") or "funasr")
     return {
-        "enhance": {"enabled": bool(enh.get("enabled")), "model": enh.get("model")},
+        "enhance": {
+            "enabled": bool((state or {}).get("effective_enhance", enh.get("enabled"))),
+            "model": enh.get("model"),
+        },
         "sr": {
             "enabled": bool(sr.get("enabled")),
             "model": sr.get("model"),
             "output_sr": int(sr.get("output_sr") or 48000),
         },
         "asr": {
-            "model": str(asr.get("model")),
+            "engine": engine,
+            "model": str(asr.get("model")) if engine == "funasr" else "moss-transcribe-diarize",
             "device": str(asr.get("device")),
             "input_source": str(asr.get("input_source") or "enhanced"),
             "spk_mode": str(asr.get("spk_mode") or "punc_segment"),
@@ -79,7 +95,9 @@ def _profile_snapshot(cfg: Config, profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _stage_fp(stage: str, cfg: Config, profile: dict[str, Any]) -> str:
+def _stage_fp(
+    stage: str, cfg: Config, profile: dict[str, Any], options: dict[str, Any] | None = None
+) -> str:
     base = {
         "stage": stage,
         "enhance": profile["enhance"],
@@ -89,7 +107,10 @@ def _stage_fp(stage: str, cfg: Config, profile: dict[str, Any]) -> str:
         "loudness": cfg.loudness,
         "encode": cfg.encode,
         "split": cfg.split,
+        "options": options or {},
     }
+    if stage == "asr" and options is not None:
+        base["moss"] = cfg.moss
     return _fingerprint(base)
 
 
@@ -124,13 +145,18 @@ def run_main_pipeline(
 ) -> dict[str, Any]:
     """Execute the full main pipeline inside the task workspace. Caller holds the workspace lock."""
     profile = cfg.profile()
-    stages = active_stages(cfg, profile)
+    task = ws.read_task() or {}
+    options = resolve_task_options(task, profile)
+    enh_on = effective_enhance(profile, options)
+    stages = active_stages(cfg, profile, options)
     progress = progress or ProgressReporter(ws, active_stages=stages)
     state: dict[str, Any] = {
         "profile": profile,
         "models": models,
         "timings": {},
         "timeline_notes": [],
+        "options": options,
+        "effective_enhance": enh_on,
     }
 
     def run_stage(name: str, fn) -> None:
@@ -139,34 +165,40 @@ def run_main_pipeline(
         progress.finish_stage(name)
 
     try:
-        _run_preprocess_stage(ws, cfg, profile, state, progress, run_stage, allow_resume)
-        _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume)
+        _run_preprocess_stage(ws, cfg, profile, state, progress, run_stage, allow_resume, options)
+        _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume, enh_on)
 
-        fp_asr = _stage_fp("asr", cfg, profile)
+        engine = options["asr_engine"]
+        fp_asr = _stage_fp("asr", cfg, profile, options)
         if allow_resume and manifest_done(ws, "asr", fp_asr, ["work/asr_raw.json"]):
             progress.start_stage("asr")
             state["asr_raw"] = read_json(ws.work_dir / "asr_raw.json", {}) or {}
             progress.update(1.0, "复用已完成的 ASR 结果")
             progress.finish_stage("asr")
         else:
-            run_stage("asr", asr_stage.run_asr)
+            if engine == "moss":
+                run_stage("asr", moss_asr.run_moss_asr)
+            else:
+                run_stage("asr", asr_stage.run_asr)
             mark_manifest(ws, "asr", fp_asr, ["work/asr_raw.json"])
 
         # normalize + contiguity
         progress.start_stage("normalize+contiguity")
         asr_raw = state.get("asr_raw") or {}
+        is_moss = engine == "moss"
         segments, notes = contiguity.build_contiguous_segments(
             asr_raw.get("sentences") or [],
             audio_duration_ms=int(state["audio_duration_ms"]),
             vad_regions=asr_raw.get("vad_regions") or [],
-            bridge_gap_ms=int(cfg.pipeline.get("bridge_gap_ms", 300)),
+            # moss: use the model's own cuts (no bridging of short gaps)
+            bridge_gap_ms=0 if is_moss else int(cfg.pipeline.get("bridge_gap_ms", 300)),
             min_non_speech_ms=int(cfg.pipeline.get("min_non_speech_ms", 100)),
             low_confidence_threshold=float(profile["asr"].get("low_confidence_threshold", 0.5)),
             max_segments=int(cfg.pipeline.get("max_segments", 5000)),
         )
         contiguity.assign_segment_ids(segments)
         # acoustic boundary refinement: snap shared boundaries to nearby silence valleys
-        if bool(cfg.pipeline.get("boundary_refine_enabled", True)):
+        if bool(cfg.pipeline.get("boundary_refine_enabled", True)) and not is_moss:
             try:
                 from backend.pipeline import boundary_refine
 
@@ -193,7 +225,7 @@ def run_main_pipeline(
         progress.finish_stage("normalize+contiguity")
 
         # split
-        fp_split = _stage_fp("split", cfg, profile)
+        fp_split = _stage_fp("split", cfg, profile, options)
         split_outputs = [splitter.audio_rel_path(s.get("speaker_id"), s["segment_id"]) for s in segments]
         if allow_resume and manifest_done(ws, "split", fp_split, split_outputs):
             prev = read_json(ws.result_path, {}) or {}
@@ -227,8 +259,10 @@ def run_main_pipeline(
         raise PipelineError(progress.stage or "pipeline", str(exc)) from exc
 
 
-def _run_preprocess_stage(ws, cfg, profile, state, progress, run_stage, allow_resume) -> None:
-    fp = _stage_fp("preprocess", cfg, profile)
+def _run_preprocess_stage(
+    ws, cfg, profile, state, progress, run_stage, allow_resume, options: dict[str, Any] | None = None
+) -> None:
+    fp = _stage_fp("preprocess", cfg, profile, options)
     outputs = ["work/audio_original_16k.wav"]
     if allow_resume and manifest_done(ws, "preprocess", fp, outputs):
         progress.start_stage("preprocess")
@@ -273,12 +307,15 @@ def _run_preprocess_stage(ws, cfg, profile, state, progress, run_stage, allow_re
     mark_manifest(ws, "preprocess", fp, outputs)
 
 
-def _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume) -> None:
+def _run_enhance_stage(
+    ws, cfg, profile, state, progress, run_stage, allow_resume, enh_on: bool = True
+) -> None:
     enh = profile["enhance"]
-    fp = _stage_fp("enhance", cfg, profile)
-    if not enh.get("enabled"):
+    fp = _stage_fp("enhance", cfg, profile, state.get("options"))
+    if not enh.get("enabled") or not enh_on:
+        reason = "任务选项 enhance=false" if not enh_on else "enhance.enabled=false"
         progress.start_stage("enhance")
-        progress.update(1.0, "已跳过增强 (enhance.enabled=false)")
+        progress.update(1.0, f"已跳过增强 ({reason})")
         progress.finish_stage("enhance")
         state["enhance_sample_rate"] = 16000
         return
@@ -354,7 +391,7 @@ def build_result(ws: Workspace, cfg: Config, profile: dict[str, Any], state: dic
         "audio_duration_ms": int(state["audio_duration_ms"]),
         "source_sample_rate": state.get("source_sample_rate"),
         "source_channels": state.get("source_channels"),
-        "pipeline_config": _profile_snapshot(cfg, profile),
+        "pipeline_config": _profile_snapshot(cfg, profile, state),
         "speakers": speakers,
         "segments": segments_out,
         "timeline_notes": list(state.get("timeline_notes") or []),

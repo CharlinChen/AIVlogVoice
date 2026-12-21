@@ -18,12 +18,14 @@ from backend.pipeline import (
 from backend.pipeline.errors import PipelineError
 from backend.pipeline.main_runner import run_main_pipeline
 from backend.pipeline.models import ModelCache
+from backend.pipeline.options import effective_enhance, resolve_task_options
 from backend.pipeline.reprocess import (
     apply_boundary_change,
     reprocess_segment_clip,
 )
 from backend.services.progress import ProgressReporter
 from backend.services.speakers import ensure_speaker, recompute_speaker_counts
+from backend.services.vllm_server import get_vllm_manager
 from backend.services.workspace import (
     Workspace,
     WorkspaceManager,
@@ -67,7 +69,15 @@ def run_main_job(job: Job, ctx: WorkerContext) -> None:
         ws.append_task_event("task", "running", "main pipeline started")
         progress = ProgressReporter(ws)
         progress.set_status("running", "开始处理")
+        options = resolve_task_options(task, cfg.profile())
+        engine = options["asr_engine"]
+        mgr = get_vllm_manager(cfg)
+        if engine == "moss":
+            mgr.mark_busy("main")
         try:
+            if engine != "moss":
+                # free GPU memory (~6 GB on an 8 GB card) before FunASR/ClearerVoice work
+                mgr.stop()
             run_main_pipeline(ws, cfg, ctx.models, progress=progress, allow_resume=True)
             task = ws.read_task() or {}
             task["status"] = "done"
@@ -86,6 +96,9 @@ def run_main_job(job: Job, ctx: WorkerContext) -> None:
             ws.save_task(task)
             progress.fail(progress.stage or "pipeline", str(exc))
             ws.append_task_event(progress.stage or "pipeline", "failed", str(exc))
+        finally:
+            if engine == "moss":
+                mgr.mark_idle("main")
 
 
 def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
@@ -128,6 +141,7 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
             update_op(status="failed", error={"stage": "load", "message": "segment not found", "time": time.time()})
             return
         profile = cfg.profile()
+        options = resolve_task_options(task, profile)
         start_ms = int(payload.get("start_ms", segment["start_ms"]))
         end_ms = int(payload.get("end_ms", segment["end_ms"]))
         source_rel = result.get("source_file") or task.get("source_path") or ""
@@ -135,59 +149,72 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
         update_op(status="running", stage="prepare", progress=2.0, start_ms=start_ms, end_ms=end_ms, error=None)
         ws.append_task_event("reprocess", "started", f"{segment_id} op={op_id} [{start_ms},{end_ms})")
 
-    # ---- 2. heavy work outside the task lock ------------------------
-    with tempfile.TemporaryDirectory(prefix=f"aivlog-reproc-{segment_id}-", dir=str(ws.work_dir)) as tmp:
-        temp_root = Path(tmp)
+    engine = options["asr_engine"]
+    mgr = get_vllm_manager(cfg)
+    if engine == "moss":
+        mgr.mark_busy("reprocess")
+    else:
+        # free GPU memory held by a resident vLLM server before FunASR work
+        mgr.stop()
+    try:
+        # ---- 2. heavy work outside the task lock ------------------------
+        with tempfile.TemporaryDirectory(prefix=f"aivlog-reproc-{segment_id}-", dir=str(ws.work_dir)) as tmp:
+            temp_root = Path(tmp)
 
-        def on_progress(v: float, msg: str | None = None) -> None:
-            stage = "asr" if (msg and "ASR" in msg) else "enhance"
-            update_op(stage=stage, progress=round(v * 100.0, 1))
+            def on_progress(v: float, msg: str | None = None) -> None:
+                stage = "asr" if (msg and "ASR" in msg) else "enhance"
+                update_op(stage=stage, progress=round(v * 100.0, 1))
 
-        try:
-            clip = reprocess_segment_clip(
-                ws,
-                cfg,
-                profile,
-                ctx.models,
-                source_rel=source_rel,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                audio_duration_ms=audio_duration_ms,
-                enhance=bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip()),
-                progress_cb=on_progress,
-                temp_root=temp_root,
-            )
-            update_op(stage="encode", progress=88.0)
-            processed_wav: Path = clip["processed_wav"]
-            mp3_tmp = temp_root / "out.mp3"
-            loud_stats = splitter.render_segment_audio(
-                cfg, ws, ctx.models, profile, processed_wav,
-                kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
-                speaker_id=segment.get("speaker_id"),
-            )
-            if not mp3_tmp.is_file() or mp3_tmp.stat().st_size == 0:
-                raise RuntimeError("mp3 encode produced empty file")
-
-            # ---- 3. commit under lock (re-read latest result) --------
-            with ctx.manager.lock_for(task_id):
-                update_op(stage="commit", progress=95.0)
-                result = ws.read_result()
-                if not isinstance(result, dict):
-                    raise PipelineError("commit", "result.json missing at commit")
-                if not any(s.get("segment_id") == segment_id for s in result.get("segments") or []):
-                    raise PipelineError("commit", "segment disappeared during reprocess")
-                _commit_reprocess(
-                    ws, cfg, ctx, result, segment_id=segment_id,
-                    start_ms=start_ms, end_ms=end_ms, clip=clip,
-                    loud_stats=loud_stats, mp3_tmp=mp3_tmp, temp_root=temp_root,
-                    update_op=update_op,
+            try:
+                clip = reprocess_segment_clip(
+                    ws,
+                    cfg,
+                    profile,
+                    ctx.models,
+                    source_rel=source_rel,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    audio_duration_ms=audio_duration_ms,
+                    enhance=bool(options["enhance"])
+                    and (bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip())),
+                    asr_engine=engine,
+                    progress_cb=on_progress,
+                    temp_root=temp_root,
                 )
-        except PipelineError as exc:
-            logger.exception("segment reprocess failed: task=%s seg=%s op=%s", task_id, segment_id, op_id)
-            _fail(exc.message)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("segment reprocess failed: task=%s seg=%s op=%s", task_id, segment_id, op_id)
-            _fail(str(exc))
+                update_op(stage="encode", progress=88.0)
+                processed_wav: Path = clip["processed_wav"]
+                mp3_tmp = temp_root / "out.mp3"
+                loud_stats = splitter.render_segment_audio(
+                    cfg, ws, ctx.models, profile, processed_wav,
+                    kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
+                    speaker_id=segment.get("speaker_id"),
+                )
+                if not mp3_tmp.is_file() or mp3_tmp.stat().st_size == 0:
+                    raise RuntimeError("mp3 encode produced empty file")
+
+                # ---- 3. commit under lock (re-read latest result) --------
+                with ctx.manager.lock_for(task_id):
+                    update_op(stage="commit", progress=95.0)
+                    result = ws.read_result()
+                    if not isinstance(result, dict):
+                        raise PipelineError("commit", "result.json missing at commit")
+                    if not any(s.get("segment_id") == segment_id for s in result.get("segments") or []):
+                        raise PipelineError("commit", "segment disappeared during reprocess")
+                    _commit_reprocess(
+                        ws, cfg, ctx, result, segment_id=segment_id,
+                        start_ms=start_ms, end_ms=end_ms, clip=clip,
+                        loud_stats=loud_stats, mp3_tmp=mp3_tmp, temp_root=temp_root,
+                        update_op=update_op,
+                    )
+            except PipelineError as exc:
+                logger.exception("segment reprocess failed: task=%s seg=%s op=%s", task_id, segment_id, op_id)
+                _fail(exc.message)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("segment reprocess failed: task=%s seg=%s op=%s", task_id, segment_id, op_id)
+                _fail(str(exc))
+    finally:
+        if engine == "moss":
+            mgr.mark_idle("reprocess")
 
 
 def _commit_reprocess(

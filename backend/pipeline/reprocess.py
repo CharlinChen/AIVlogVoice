@@ -65,6 +65,7 @@ def reprocess_segment_clip(
     end_ms: int,
     audio_duration_ms: int,
     enhance: bool = True,
+    asr_engine: str = "funasr",
     progress_cb=None,
     temp_root: Path,
 ) -> dict[str, Any]:
@@ -121,56 +122,65 @@ def reprocess_segment_clip(
             current = enh_wav
         _p(0.5, "增强完成")
 
-    # --- ASR without speaker clustering
+    # --- ASR (moss engine: single clip via vLLM; otherwise FunASR without clustering)
     _p(0.7, "ASR 识别（不重跑说话人聚类）")
     asr_input = current
-    asr_model = models.funasr(profile, with_spk=False)
-    generate_kwargs: dict[str, Any] = {
-        "batch_size_s": int(asr_cfg.get("batch_size_s", 300)),
-        "sentence_timestamp": True,
-        "return_spk_res": False,
-    }
-    try:
-        results = asr_model.generate(input=str(asr_input), **generate_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        raise PipelineError("reprocess", f"ASR failed: {exc}") from exc
-    sentences: list[dict[str, Any]] = []
-    for item in results or []:
-        if not isinstance(item, dict):
-            continue
-        if item.get("sentence_info"):
-            sentences.extend(item["sentence_info"])
-        elif item.get("text"):
-            sentences.append({"text": item.get("text"), "start": 0, "end": 0})
-    text_parts: list[str] = []
-    confidences: list[float] = []
-    for s in sentences:
-        t = str(s.get("text") or s.get("sentence") or "").strip()
-        if t:
-            text_parts.append(t)
-        for key in ("confidence", "score"):
-            if s.get(key) is not None:
-                try:
-                    confidences.append(float(s[key]))
-                except (TypeError, ValueError):
-                    pass
-    text = "".join(text_parts).strip()
-    confidence = float(sum(confidences) / len(confidences)) if confidences else None
-    if confidence is not None:
-        confidence = max(0.0, min(1.0, confidence))
+    if asr_engine == "moss":
+        from backend.pipeline import moss_asr
 
-    # --- VAD on the clip to decide low_confidence vs non_speech when text empty
-    vad_regions: list[tuple[int, int]] = []
-    if not text:
-        try:
-            vad_regions = asr_stage.run_vad(cfg, models, profile, asr_input)
-        except Exception:  # noqa: BLE001
-            vad_regions = []
-    threshold = float(asr_cfg.get("low_confidence_threshold", 0.5))
-    if text:
-        kind = "low_confidence" if (confidence is not None and confidence < threshold) else "speech"
+        _p(0.72, "MOSS 识别")
+        clip_res = moss_asr.transcribe_clip_moss(cfg, asr_input, duration_ms=max(1, end_ms - start_ms))
+        text = str(clip_res.get("text") or "").strip()
+        confidence = None
+        kind = "speech" if text else "non_speech"
     else:
-        kind = "low_confidence" if vad_regions else "non_speech"
+        asr_model = models.funasr(profile, with_spk=False)
+        generate_kwargs: dict[str, Any] = {
+            "batch_size_s": int(asr_cfg.get("batch_size_s", 300)),
+            "sentence_timestamp": True,
+            "return_spk_res": False,
+        }
+        try:
+            results = asr_model.generate(input=str(asr_input), **generate_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise PipelineError("reprocess", f"ASR failed: {exc}") from exc
+        sentences: list[dict[str, Any]] = []
+        for item in results or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("sentence_info"):
+                sentences.extend(item["sentence_info"])
+            elif item.get("text"):
+                sentences.append({"text": item.get("text"), "start": 0, "end": 0})
+        text_parts: list[str] = []
+        confidences: list[float] = []
+        for s in sentences:
+            t = str(s.get("text") or s.get("sentence") or "").strip()
+            if t:
+                text_parts.append(t)
+            for key in ("confidence", "score"):
+                if s.get(key) is not None:
+                    try:
+                        confidences.append(float(s[key]))
+                    except (TypeError, ValueError):
+                        pass
+        text = "".join(text_parts).strip()
+        confidence = float(sum(confidences) / len(confidences)) if confidences else None
+        if confidence is not None:
+            confidence = max(0.0, min(1.0, confidence))
+
+        # --- VAD on the clip to decide low_confidence vs non_speech when text empty
+        vad_regions: list[tuple[int, int]] = []
+        if not text:
+            try:
+                vad_regions = asr_stage.run_vad(cfg, models, profile, asr_input)
+            except Exception:  # noqa: BLE001
+                vad_regions = []
+        threshold = float(asr_cfg.get("low_confidence_threshold", 0.5))
+        if text:
+            kind = "low_confidence" if (confidence is not None and confidence < threshold) else "speech"
+        else:
+            kind = "low_confidence" if vad_regions else "non_speech"
 
     # --- trim pad and write 16 kHz processed wav for loudness/encode (SR happens there)
     _p(0.85, "响度归一与编码")

@@ -6,7 +6,7 @@
 ## 1. 进程模型
 
 - **单进程**：`uvicorn backend.main:app`。启动时创建 `TaskQueue` 与后台 worker 线程。
-- **GPU 串行**：worker 线程同一时刻只执行一个 job；GPU 只被该线程使用。
+- **GPU 串行**：worker 线程同一时刻只执行一个 job；GPU 只被该线程使用。MOSS-ASR 方案的 vLLM 服务是进程内管理的常驻子进程（`services/vllm_server.py`，见 06 §3）：MOSS 任务开始时拉起、处理完保留；页面按钮手动销毁；开始执行 FunASR 任务时若其在运行先销毁。
 - **HTTP 线程**：只处理请求、读写 JSON（小文件）、响应音频（大文件用 `FileResponse`/流式，支持 Range）。
 - 工作区锁：每个 task 一个 `threading.RLock`（进程内），保护「编辑/重处理 vs HTTP 请求读写」的并发。
 
@@ -93,6 +93,29 @@ reprocess:
   max_expand_ms: 5000
   context_pad_ms: 0
 
+moss:                          # ASR 方案二选一中的 MOSS-ASR（06 文档）；asr_engine=moss 时生效
+  chunk_ms: 300000             # 5 分钟分块
+  overlap_ms: 10000            # 相邻块重叠 10 s
+  reference:
+    max_sentence_ms: 10000     # 每说话人参考音频取一句完整句子（不超此长度）
+    edge_pad_ms: 100           # 参考句前后上下文余量
+    gap_ms: 3000               # 说话人之间静音间隔
+    pad_multiple_ms: 5000      # 参考前缀总长按 5 s 倍数向上取整
+    prompt_suffix: ""          # 参考前缀块只用默认转写提示词；不追加指令（实测模型照常输出时间戳并给参考段标 S01/S02，后处理按 ref_total_ms 丢弃；长指令会丢时间戳格式）
+  vllm:
+    base_url: http://127.0.0.1:8898
+    served_model_name: moss-transcribe-diarize
+    model_dir: ./data/models/moss-transcribe-diarize
+    max_model_len: 16384
+    gpu_memory_utilization: 0.55
+    max_num_seqs: 1
+    audio_limit_samples: 160000
+    max_completion_tokens: 8192
+    request_timeout_s: 600
+    startup_timeout_s: 300
+    bin: null                  # vllm 可执行文件；null 时用 <venv>/Scripts/vllm.exe
+    cudart_path: null          # Windows VLLM_CUDART_SO_PATH；null 时自动查找 site-packages 下的 cudart64_13.dll
+
 queue:
   max_pending_jobs: 64
 ```
@@ -130,7 +153,7 @@ data/workspaces/<task_id>/
 
 ### 3.2 上传处理
 
-- `POST /api/tasks`（multipart，字段 `file`）：流式读取（`UploadFile.file` 分块 1MB）写入 `upload_tmp/<uuid>`，同时累计字节数；超 `max_upload_mb` 返回 413。
+- `POST /api/tasks`（multipart，字段 `file`；可选字段 `enhance` = `true|false`、`asr_engine` = `funasr|moss`，缺省 `enhance` 跟随 profile、`asr_engine=funasr`，非法值 400 `invalid_option`）：流式读取（`UploadFile.file` 分块 1MB）写入 `upload_tmp/<uuid>`，同时累计字节数；超 `max_upload_mb` 返回 413。选项写入 `task.json.options`；对 `asr_engine=moss` 的任务基础设施校验（vLLM 二进制/模型目录存在，缺失 400 `moss_unavailable`）。
 - 文件名清洗：取 basename，去除路径分隔符与控制字符，保留扩展名；空名用 `audio.<ext>`；同名不覆盖（task_id 隔离）。
 - 检查磁盘剩余 `disk_min_free_gb`，不足返回 507。
 - 创建 task_id 与工作区、移动 tmp 文件到 `original/`，写 `task.json`（status `queued`），入队 MainJob，返回 `201 {task_id, status}`。
@@ -253,7 +276,7 @@ def run_main(job, ctx):
 
 | 方法 | 路径 | 请求 | 响应 | 说明 |
 |---|---|---|---|---|
-| POST | `/api/tasks` | multipart `file` | 201 `{task_id, status:"queued", filename}` | 上传并创建任务 |
+| POST | `/api/tasks` | multipart `file`（+ 可选 `enhance`、`asr_engine`） | 201 `{task_id, status:"queued", filename}` | 上传并创建任务（选项见 06 §1） |
 | GET | `/api/tasks` | – | `[{task_id, filename, duration_ms, status, overall_percent, stage, created_at, updated_at}]` | 按创建时间倒序 |
 | GET | `/api/tasks/{task_id}` | – | TaskDetail（下表） | 轮询用 |
 | DELETE | `/api/tasks/{task_id}` | – | 204 | 删除工作区；queued/running 不允许（409） |
@@ -270,6 +293,8 @@ def run_main(job, ctx):
 | POST | `/api/tasks/{task_id}/export` | – | 201 `{filename, download_url}` | 生成导出 JSON |
 | GET | `/api/tasks/{task_id}/exports/{filename}` | – | `application/json` 下载 | 导出下载 |
 | GET | `/api/config` | – | 前端可用的配置子集（profile 名、阈值等） | – |
+| GET | `/api/moss/status` | – | `{state, base_url, pid, model, error}` | vLLM 服务状态（`stopped|starting|running|stopping`，见 06 §3） |
+| POST | `/api/moss/stop` | – | 202 `{state:"stopping"}` | 手动销毁 vLLM 服务；有 MOSS 任务/重处理运行中时 409 `moss_busy` |
 
 TaskDetail:
 
@@ -293,7 +318,7 @@ TaskDetail:
 
 ### 6.1 语义细节
 
-- `POST /api/tasks` 上传成功返回 `201 {task_id, status:"queued", filename}`；上传大小超限返回 413，磁盘空间不足返回 507，队列满返回 503，空文件返回 400。
+- `POST /api/tasks` 上传成功返回 `201 {task_id, status:"queued", filename}`；上传大小超限返回 413，磁盘空间不足返回 507，队列满返回 503，空文件返回 400；可选表单字段 `enhance`/`asr_engine` 非法返回 400 `invalid_option`；选项与取值规则见 06 §1。
 - `DELETE /api/tasks/{task_id}` 仅允许非 queued/running 且无运行中 operation 的任务，否则 409。
 - `GET /api/operations/{op_id}` 返回 `{op_id, task_id, segment_id, status, stage, progress, start_ms, end_ms, error, result, created_at, updated_at}`；`result` 含重处理后的 `text/kind/confidence/gain_db/start_ms/end_ms`。
 - `PATCH` 请求字段可选；`speaker_id` 允许 `null` 或字符串；若传入不存在的 speaker，服务端自动创建到 `speakers` 列表（`speaker_N` 编号或用户自定义名）。改动文本/说话人不会改变 `start_ms/end_ms`。

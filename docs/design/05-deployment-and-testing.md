@@ -11,23 +11,36 @@
 | Node.js | ≥18 + pnpm/npm（前端构建） | 生产可由 FastAPI 托管 `frontend/dist` 静态文件 |
 | ClearerVoice | `pip install clearvoice` | 模型首次运行自动下载到缓存目录 |
 | FunASR | `pip install funasr modelscope` | 同上 |
+| vLLM（可选） | `vllm 0.35.0`（Windows 社区 wheel `SystemPanic/vllm-windows` cp312 + CUDA 13.2） | 用于 MOSS-Transcribe-Diarize 加速；`asr_engine=moss` 任务使用，见 §1.2、`06-moss-asr.md` §3 |
 
-`pyproject.toml` 依赖（与参考仓库声明一致，已锁定版本）：
+`pyproject.toml` 依赖（与参考仓库声明一致，已锁定版本；传统管线与 vLLM 共用同一 `.venv`）：
 
 ```toml
 dependencies = [
   "fastapi==0.168.3", "uvicorn[standard]==0.58.0", "pydantic==2.14.4",
   "python-multipart==0.0.37", "pyyaml==6.0.5",
   "clearvoice==0.1.2", "funasr==1.4.29", "modelscope==1.40.3",
-  "torch==2.11.0", "torchaudio==2.11.0", "numpy==1.26.4", "soundfile==0.12.1",
+  "torch==2.14.1", "torchaudio==2.11.1", "transformers==5.25.1",
+  "numpy==1.26.4", "soundfile==0.12.1",
 ]
 [project.optional-dependencies]
 dev = ["pytest==9.2.0", "httpx==0.29.0"]
 ```
 
-版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29 及其 `docs/community_growth_20k.md` 记录的已验证 GPU 组合（`torch 2.11.0+cu128` + `torchaudio 2.11.0+cu128`）。GPU 版 torch 需从 `https://download.pytorch.org/whl/cu128` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）；`torchvision==0.26.0+cu128` 随同安装。CPU-only 环境可用 CPU wheel 安装同版本 torch。
+版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29、vLLM 0.35.0 Windows wheel 元数据（`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers<5.26.0,>=5.16.1`）。GPU 版 torch 从 `https://download.pytorch.org/whl/cu132` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）。`transformers` 被 vLLM 的 `<5.26` 上限钉到 `5.25.1`。安装命令（含 `constraints.txt` 与 `overrides.txt`）见 `README.md`「安装」一节。
 
-模型缓存：`storage.model_cache_dir`（默认 `./data/models`）下 `clearvoice/checkpoints/<模型名>` 与 `modelscope/`；HuggingFace 不可直连时设置 `HF_ENDPOINT=https://hf-mirror.com`。
+模型缓存：`storage.model_cache_dir`（默认 `./data/models`）下 `clearvoice/checkpoints/<模型名>`、`modelscope/`、`moss-transcribe-diarize/`（vLLM 用的 MOSS 权重）；HuggingFace 不可直连时设置 `HF_ENDPOINT=https://hf-mirror.com`。
+
+### 1.2 vLLM（MOSS-Transcribe-Diarize）与 Windows 注意事项
+
+vLLM 0.35.0 内置 `MossTranscribeDiarizeForConditionalGeneration`（`vllm/model_executor/models/moss_transcribe_diarize.py`），以 OpenAI 兼容 `/v1/audio/transcriptions` 提供转写（`response_format=diarized_json` 返回带 `start/end/speaker/text` 的 `segments`）。主流程接入方式（MOSS-ASR 方案、vLLM 服务生命周期）见 `06-moss-asr.md`；启动命令与实测数据见 `README.md`。
+
+Windows / 8GB 显存要点（完整列表见 `README.md`「环境坑」）：
+
+- 官方 vLLM 不支持原生 Windows，用社区 wheel（`SystemPanic/vllm-windows`）；启动需 `PYTHONUTF8=1`（控制台 GBK 编码问题）与 `VLLM_CUDART_SO_PATH`（指向 `cudart64_13.dll`）。
+- MOSS 实现的显存 profiling 用 `MAX_AUDIO_DURATION_S = 90*60` 的虚拟音频；8GB 显存下 KV cache 预算为负导致启动失败。启动参数加 `--limit-mm-per-prompt '{"audio":{"count":1,"length":160000}}'` 限制 profiling 虚拟音频长度（不改 `site-packages`）。
+- `opencv-python-headless` 与 `fastapi` 需用 `--overrides` 偏离 vLLM 元数据声明以兼容传统管线（`numpy==1.26.4`、FastAPI 0.168.3），实测可用；`uv pip check` 报这两条不一致属预期。
+- 模型/数据实测结论：降噪（FRCRN_SE_16K）对 MOSS 是拖累（错听变多、diarization 变差），MOSS 应喂原始音频；5 分钟片段 vLLM ~8~10s vs Transformers ~62s（约 7 倍）。
 
 ### 1.1 环境变量
 
@@ -107,7 +120,7 @@ configs/default.yaml  # 入库
 
 测试用 `AIVLOG_FAKE_MODELS=1` 与小型合成音频（ffmpeg 生成正弦/静音/噪声 wav），不依赖 GPU。
 
-当前实现已覆盖的测试文件（`tests/`，53 项全部通过）：`test_offsets.py`、`test_contiguity.py`（含 normalize）、`test_loudness.py`、`test_export.py`、`test_workspace.py`、`test_speaker_cluster.py`（分块聚类）、`test_boundary_refine.py`（句内拆句 + 边界吸附）、`test_api.py`（上传/管线/列表/详情/播放 Range/PATCH 与文件移动/重处理/边界修改连续性/导出/删除/重试/路径穿越/说话人管理）。前端以 `npm run build`（`vue-tsc` + `vite`）校验类型与打包。
+当前实现已覆盖的测试文件（`tests/`，67 项全部通过）：`test_offsets.py`、`test_contiguity.py`（含 normalize）、`test_loudness.py`、`test_export.py`、`test_workspace.py`、`test_speaker_cluster.py`（分块聚类）、`test_boundary_refine.py`（句内拆句 + 边界吸附）、`test_api.py`（上传/管线/列表/详情/播放 Range/PATCH 与文件移动/重处理/边界修改连续性/导出/删除/重试/路径穿越/说话人管理）、`test_moss.py`（任务选项 `enhance`/`asr_engine`、MOSS 分块/参考音频凑整/说话人映射/跨块合并、假模型 MOSS 全流程）。前端以 `npm run build`（`vue-tsc` + `vite`）校验类型与打包。
 
 实现补充说明（与设计 §4 相关）：
 - `AIVLOG_FAKE_MODELS=1` 的假模型：增强/超分为音频拷贝或重采样，ASR 生成周期性确定性 `sentence_info`（含两个说话人与间隙），VAD 返回该周期语音区间；模型缓存命中路径仍走真实 `ModelCache` 接口。

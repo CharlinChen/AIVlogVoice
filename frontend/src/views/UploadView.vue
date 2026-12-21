@@ -2,7 +2,8 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteTask, getPublicConfig, listTasks, retryTask, uploadTask } from '../api/tasks'
-import type { PublicConfig, TaskSummary } from '../types'
+import { getMossStatus, stopMossService } from '../api/moss'
+import type { AsrEngine, MossStatus, PublicConfig, TaskSummary } from '../types'
 import { errorMessage } from '../api/client'
 import { formatDateTime, formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
 import ProgressBar from '../components/ProgressBar.vue'
@@ -16,6 +17,12 @@ const loading = ref(true)
 const loadError = ref<string | null>(null)
 const toast = ref<{ text: string; error?: boolean } | null>(null)
 const uploads = ref<{ name: string; percent: number; abort: () => void; status: 'uploading' | 'done' | 'error' | 'aborted'; error?: string }[]>([])
+
+// task-level options (docs/design/06 §1)
+const enhance = ref(true)
+const asrEngine = ref<AsrEngine>('funasr')
+const mossStatus = ref<MossStatus | null>(null)
+const mossStopping = ref(false)
 
 function showToast(text: string, error = false) {
   toast.value = { text, error }
@@ -54,11 +61,13 @@ async function uploadOne(file: File) {
         entry.percent = p
       },
       controller.signal,
+      { enhance: enhance.value, asrEngine: asrEngine.value },
     )
     entry.status = 'done'
     showToast(`已上传 ${file.name}，开始处理`)
     await refreshTasks()
     polling.start()
+    void refreshMossStatus()
   } catch (err: any) {
     if (err?.code === 'aborted') {
       entry.status = 'aborted'
@@ -102,12 +111,68 @@ function openTask(task: TaskSummary) {
   void router.push(`/tasks/${task.task_id}`)
 }
 
+async function refreshMossStatus() {
+  try {
+    mossStatus.value = await getMossStatus()
+  } catch {
+    /* keep previous status on transient errors */
+  }
+}
+
+const mossPolling = usePolling(async () => {
+  await refreshMossStatus()
+  // always continue while the page is open: vLLM may be started/stopped by
+  // the worker (MOSS task start, FunASR task start) without a page action
+  return true
+}, 2000)
+
+async function onStopMoss() {
+  if (mossStopping.value) return
+  mossStopping.value = true
+  try {
+    await stopMossService()
+    showToast('正在停止 vLLM 服务')
+    await refreshMossStatus()
+    mossPolling.start()
+  } catch (err) {
+    showToast(errorMessage(err), true)
+  } finally {
+    mossStopping.value = false
+  }
+}
+
+function optionLabel(task: TaskSummary): string {
+  const opt = task.options || {}
+  const engine = opt.asr_engine === 'moss' ? 'MOSS' : 'VAD+ASR'
+  const enh = opt.enhance === false ? '降噪关' : '降噪开'
+  return `${engine} · ${enh}`
+}
+
+function mossStateLabel(s: MossStatus | null): string {
+  if (!s) return '状态未知'
+  switch (s.state) {
+    case 'running':
+      return s.busy ? '运行中（有任务）' : '运行中（常驻）'
+    case 'starting':
+      return '启动中…'
+    case 'stopping':
+      return '停止中…'
+    default:
+      return '未运行'
+  }
+}
+
 onMounted(async () => {
   try {
     config.value = await getPublicConfig()
+    if (config.value?.profile) {
+      enhance.value = config.value.profile.enhance?.enabled !== false
+    }
   } catch {
     config.value = null
   }
+  void refreshMossStatus()
+  mossPolling.start()
   try {
     await refreshTasks()
     if (tasks.value.some((t) => t.status === 'running' || t.status === 'queued')) {
@@ -133,6 +198,42 @@ onMounted(async () => {
     </header>
 
     <section class="card upload-card">
+      <div class="options">
+        <div class="option-row">
+          <label class="option-label">预处理（降噪 / 人声增强）</label>
+          <label class="option-check">
+            <input v-model="enhance" type="checkbox" :disabled="config ? !config.profile.enhance.enabled : false" />
+            <span>{{ config && !config.profile.enhance.enabled ? '配置已关闭增强（profile）' : '上传后先降噪再识别（取消勾选则用原始音频）' }}</span>
+          </label>
+        </div>
+        <div class="option-row">
+          <label class="option-label">ASR 方案</label>
+          <div class="option-radios">
+            <label class="option-check">
+              <input v-model="asrEngine" type="radio" value="funasr" />
+              <span>VAD+ASR（FunASR）</span>
+            </label>
+            <label class="option-check">
+              <input v-model="asrEngine" type="radio" value="moss" :disabled="config?.moss?.available === false" />
+              <span>MOSS（MOSS-Transcribe-Diarize）</span>
+            </label>
+            <span v-if="config?.moss && config.moss.available === false" class="muted warn">
+              MOSS 不可用：{{ config.moss.unavailable_reason || '缺少 vLLM 或模型' }}
+            </span>
+          </div>
+        </div>
+        <div class="option-row moss-row">
+          <label class="option-label">vLLM 服务</label>
+          <div class="moss-status">
+            <span class="badge" :class="`moss-${mossStatus?.state || 'stopped'}`">{{ mossStateLabel(mossStatus) }}</span>
+            <span v-if="mossStatus?.base_url" class="muted">{{ mossStatus.base_url }}</span>
+            <button class="small" :disabled="mossStopping || mossStatus?.state === 'stopped' || mossStatus?.busy" @click="onStopMoss">
+              停止 vLLM 服务
+            </button>
+            <span class="muted">MOSS 任务开始时自动拉起并常驻；切回 VAD+ASR 开始新任务时自动停止</span>
+          </div>
+        </div>
+      </div>
       <UploadDropzone :disabled="false" @files="onFiles" />
       <div v-if="uploads.length" class="uploads">
         <div v-for="(u, i) in uploads" :key="i" class="upload-item">
@@ -169,6 +270,7 @@ onMounted(async () => {
               <strong class="filename">{{ task.filename }}</strong>
               <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
               <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
+              <span v-if="task.options && task.options.asr_engine" class="badge option-badge">{{ optionLabel(task) }}</span>
               <span class="muted task-time">{{ formatDateTime(task.created_at) }}</span>
             </div>
             <div v-if="task.status === 'running' || task.status === 'queued'" class="task-progress">
@@ -278,6 +380,52 @@ button.link {
   display: flex;
   gap: 8px;
   flex: 0 0 auto;
+}
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.option-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.option-label {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 160px;
+}
+.option-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.option-radios {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.moss-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+button.small {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.warn {
+  color: #b91c1c;
 }
 .empty {
   padding: 16px 0;
