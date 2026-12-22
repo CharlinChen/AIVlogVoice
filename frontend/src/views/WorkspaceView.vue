@@ -22,6 +22,10 @@ const resultError = ref<string | null>(null)
 const toast = ref<{ text: string; error?: boolean } | null>(null)
 const exporting = ref(false)
 const filterSpeaker = ref<string | null | undefined>(undefined)
+const tailDrafts = ref<Record<string, number>>({})
+const hasActiveOps = computed(() => (task.value?.operations || []).some(
+  (op) => op.status === 'queued' || op.status === 'running',
+))
 
 const { playingSegmentId, playError, pause } = useAudioPlayer()
 
@@ -52,6 +56,7 @@ function showToast(text: string, error = false) {
 }
 
 async function loadTask(): Promise<boolean> {
+  const wasProcessing = hasActiveOps.value
   try {
     task.value = await getTask(taskId.value)
     loadError.value = null
@@ -59,7 +64,7 @@ async function loadTask(): Promise<boolean> {
     loadError.value = errorMessage(err)
     throw err
   }
-  if (task.value.status === 'done' && !result.value) {
+  if (task.value.status === 'done' && (!result.value || (wasProcessing && !hasActiveOps.value))) {
     await loadResult()
   }
   if (task.value.status === 'failed') {
@@ -67,13 +72,13 @@ async function loadTask(): Promise<boolean> {
     return false
   }
   // keep polling while task is not terminal or any operation is active
-  const hasOps = (task.value.operations || []).some((o) => o.status === 'queued' || o.status === 'running')
-  return task.value.status === 'queued' || task.value.status === 'running' || hasOps
+  return task.value.status === 'queued' || task.value.status === 'running' || hasActiveOps.value
 }
 
 async function loadResult() {
   try {
     result.value = await getResult(taskId.value)
+    tailDrafts.value = {}
     resultError.value = null
   } catch (err) {
     resultError.value = errorMessage(err)
@@ -126,9 +131,27 @@ function onSelectSpeaker(speakerId: string | null) {
   speakerFilter.value = speakerId
 }
 
-function onEdit(segmentId: string) {
+const tailRoom = computed(() => {
+  const room: Record<string, number> = {}
+  const segments = result.value?.segments || []
+  for (let index = 0; index + 1 < segments.length; index++) {
+    const segment = segments[index]
+    const next = segments[index + 1]
+    if (segment.speaker_id && !next.speaker_id && next.kind === 'non_speech'
+      && !next.text?.trim() && next.start_ms === segment.end_ms) {
+      room[segment.segment_id] = next.end_ms - next.start_ms
+    }
+  }
+  return room
+})
+
+function onEdit(segmentId: string, startMs: number, endMs: number) {
   pause()
-  void router.push(`/tasks/${taskId.value}/segments/${segmentId}`)
+  const extension = tailDrafts.value[segmentId]
+  void router.push({
+    path: `/tasks/${taskId.value}/segments/${segmentId}`,
+    query: extension ? { extend: extension, start: startMs, end: endMs } : {},
+  })
 }
 
 onMounted(async () => {
@@ -227,8 +250,11 @@ onBeforeUnmount(() => {
               :segment="seg"
               :speakers="result.speakers"
               :playing="playingSegmentId === seg.segment_id"
+              :tail-draft="tailDrafts[seg.segment_id]"
+              :can-extend="!hasActiveOps && (tailRoom[seg.segment_id] || 0) >= (tailDrafts[seg.segment_id] || 0) + 100"
+              @extend="tailDrafts[seg.segment_id] = (tailDrafts[seg.segment_id] || 0) + 100"
               @select-speaker="onSelectSpeaker"
-              @edit="onEdit"
+              @edit="onEdit(seg.segment_id, seg.start_ms, seg.end_ms)"
             />
             <div v-if="!filteredSegments.length" class="muted empty">该筛选条件下没有片段</div>
           </div>

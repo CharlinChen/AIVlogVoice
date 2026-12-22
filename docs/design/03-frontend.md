@@ -123,8 +123,7 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 │                                                            │
 │ ── 从原始录音重新处理此片段 ──                                 │
 │ 原始时间范围: [00:00:04.100] – [00:00:06.800]  （可微调，毫秒） │
-│ 说明: 按任务预处理与后处理选项重新生成片段及 ASR， │
-│       说话人沿用当前设置，可保存后手动纠正。                    │
+│ 预处理（识别前） · 后处理（生成音频） · ASR 方案               │
 │ [从原始录音重新处理]   （处理中显示进度）                       │
 │                                                            │
 │ 元信息: 类型=speech · 置信度=0.92 · 增益=+3.5dB · 状态=未修改   │
@@ -134,15 +133,17 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 ### 4.1 交互
 
 - 进入页面：`GET /api/tasks/{id}/result` 找到 segment（或专用 `GET /api/tasks/{id}/segments/{seg}` 返回单段，推荐增加），回填表单；同时请求 `GET /api/tasks/{id}/speakers` 填充下拉选项（含“新建说话人”选项输入）。
-- 试听：播放当前片段 mp3。
+- 试听播放已保存片段的 MP3。
+- 片段列表在紧邻且有至少 100 ms 无语音时提供「尾部 +100 ms」。判断邻居使用完整时间轴，包含筛选后隐藏的片段。可按 100 ms 累加，列表显示待保存的结束时间。「编辑」带入该时间，还可以撤销扩展。
 - **保存修改**：`PATCH /api/tasks/{id}/segments/{seg}` 传 `{text, speaker_id}`（仅变更字段）；成功后更新页面数据并 toast；后端可能移动了文件、更新了 `file_rev`。
 - **从原始录音重新处理**：
   1. 可修改起止时间（前端校验 `end > start`、范围在 `[0, audio_duration_ms]`；相对原片段边界的外扩上限由后端校验并返回错误提示）；默认原值。
-  2. 点击按钮 → `POST /api/tasks/{id}/segments/{seg}/reprocess` 传 `{start_ms, end_ms}`（若表单有未保存的 text/speaker 也一并传入？——**约定：重处理不自动保存编辑文本**，仅提交时间边界；用户编辑文本/说话人需先点“保存修改”，重处理完成后返回的新文本/说话人按后端结果回填。为避免困惑，页面在重处理前提示“未保存的修改将丢失”若有脏字段）。
-  3. 得到 `op_id`，轮询 `GET /api/operations/{op_id}`（500~1000ms）展示阶段进度（切取原始片段 → 降噪 → 超分 → ASR → 编码）。
+  2. 预处理、后处理和 ASR 选项默认沿用任务设置。可勾选降噪增强、超分辨率、响度归一化及选择 FunASR 或 MOSS。预处理已完成的步骤由后处理继承。
+  3. 点击按钮后向 `POST /api/tasks/{id}/segments/{seg}/reprocess` 提交 `{start_ms, end_ms, options, tail_extension_ms?}`，按 `op_id` 轮询操作进度。未保存的手工文本或说话人修改会触发确认提示。
   4. `done`：重新拉取 segment 数据回填（新 text、confidence、gain_db、audio_file 版本）；试听按钮播放新音频。
   5. `failed`：显示错误，原片段保持不变，可重试。
 - 重处理进行中：禁用保存和再次重处理按钮；离开页面不影响后台任务（返回列表时该行在操作完成后刷新——列表在存在运行中 operations 时 1s 轮询 task 详情并在 `operations` 全部结束后拉 result）。
+- 编辑页根据 `GET /api/config` 的 `segment_reprocess_options` 判断运行中的后端是否接收片段级处理选项。旧版后端需要重启，编辑页会禁用提交并提示刷新。
 - 未保存离开：浏览器 `beforeunload` 提示（可选）。
 - 显示 BGM 无关：`non_speech`/`low_confidence` 片段同样可以进入编辑页且可重处理（重处理后按新 ASR 结果判 kind）。
 

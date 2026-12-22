@@ -10,8 +10,10 @@ from fastapi.responses import FileResponse
 
 from backend.api.deps import api_error, get_state, get_workspace
 from backend.api.tasks import validate_task_id_or_400
-from backend.pipeline.reprocess import validate_reprocess_bounds
+from backend.pipeline.options import InvalidOption, parse_upload_options, resolve_task_options
+from backend.pipeline.reprocess import TAIL_STEP_MS, validate_reprocess_bounds, validate_tail_extension
 from backend.services.speakers import apply_segment_edit
+from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
     WorkspaceError,
     validate_result,
@@ -145,6 +147,38 @@ def reprocess_segment(request: Request, task_id: str, segment_id: str, body: dic
             )
         except WorkspaceError as exc:
             raise api_error(exc.status_code, exc.code, exc.message) from exc
+        extension = body.get("tail_extension_ms", 0)
+        if type(extension) is not int or extension < 0 or extension % TAIL_STEP_MS:
+            raise api_error(400, "invalid_tail_extension", "尾部扩展须为 100 ms 的整数倍。")
+        if extension:
+            try:
+                validate_tail_extension(result, seg, start_ms, end_ms, extension)
+            except WorkspaceError as exc:
+                raise api_error(exc.status_code, exc.code, exc.message) from exc
+        options = None
+        if "options" in body:
+            raw = body["options"]
+            if not isinstance(raw, dict):
+                raise api_error(400, "invalid_option", "options must be an object")
+            profile = state.cfg.profile()
+            defaults = resolve_task_options(ws.read_task(), profile)
+            if "pre_enhance" not in defaults:
+                defaults.update(
+                    pre_enhance=defaults["enhance"] and bool(profile["enhance"].get("enabled")),
+                    post_sr=bool(profile["sr"].get("enabled", True)),
+                    post_loudness=bool(state.cfg.loudness.get("enabled", True)),
+                )
+            requested = {**defaults, **raw}
+            try:
+                options = parse_upload_options(
+                    profile, asr_engine_raw=requested["asr_engine"], processing=requested,
+                )
+            except InvalidOption as exc:
+                raise api_error(400, "invalid_option", str(exc)) from exc
+            if options["asr_engine"] == "moss":
+                ok, reason = moss_available(state.cfg)
+                if not ok:
+                    raise api_error(400, "moss_unavailable", reason)
         now = time.time()
         op_id = f"op_{int(now)}_{time.strftime('%H%M%S', time.localtime(now))[-6:]}_{__import__('uuid').uuid4().hex[:6]}"
         op = {
@@ -162,11 +196,14 @@ def reprocess_segment(request: Request, task_id: str, segment_id: str, body: dic
             "created_at": now,
             "updated_at": now,
         }
+        if options is not None:
+            op["options"] = options
+        if extension:
+            op["tail_extension_ms"] = extension
         ws.save_operation(op)
         try:
             state.queue.enqueue_reprocess(
-                task_id,
-                {"op_id": op_id, "segment_id": segment_id, "start_ms": start_ms, "end_ms": end_ms},
+                task_id, {**op, "original_bounds": (seg["start_ms"], seg["end_ms"])},
             )
         except Exception as exc:  # queue.Full
             op["status"] = "failed"

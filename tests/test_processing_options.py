@@ -1,9 +1,10 @@
 """Audio effect inheritance across recognition, export and manual edits."""
 from itertools import product
+from threading import Event
 
 import soundfile as sf
 
-from backend.pipeline import enhance, loudness, super_resolution
+from backend.pipeline import enhance, ffmpeg_utils, loudness, moss_asr, super_resolution
 from backend.pipeline.options import parse_upload_options, remaining_steps
 from tests.conftest import wait_for_operation, wait_for_task
 
@@ -98,3 +99,103 @@ def test_preprocessing_is_inherited(client, sample_wav, monkeypatch):
     tid, _, result = upload(client, sample_wav, fields)
     assert events == ["enhance_file", "enhance_file"]
     assert len(list((client.app.state.aivlog.manager.get(tid).work_dir / "moss/recovery").iterdir())) == 2
+
+
+def test_tail_extension_commits_with_clip_options(client, sample_wav, monkeypatch):
+    effects = ("enhance", "sr", "loudness")
+    disabled = {f"{stage}_{effect}": False for stage in ("pre", "post") for effect in effects}
+    tid, task_options, result = upload(client, sample_wav, disabled)
+    segment, silence = next(
+        (a, b) for a, b in zip(result["segments"], result["segments"][1:])
+        if a["speaker_id"] and b["kind"] == "non_speech" and b["end_ms"] - b["start_ms"] > 100
+    )
+    route = f"/api/tasks/{tid}/segments/{segment['segment_id']}/reprocess"
+    ws = client.app.state.aivlog.manager.get(tid)
+    old_audio = ws.resolve(segment["audio_file"]).read_bytes()
+    request = {
+        "start_ms": segment["start_ms"], "end_ms": segment["end_ms"] + 100,
+        "tail_extension_ms": 100,
+        "options": {**disabled, "asr_engine": "moss", "pre_sr": True, "post_enhance": True},
+    }
+    invalid_tail = {**request, "end_ms": request["end_ms"] + 100}
+    assert client.post(route, json=invalid_tail).status_code == 409
+    assert client.post(route, json={**request, "options": {"asr_engine": "missing"}}).status_code == 400
+
+    recognizing, resume = Event(), Event()
+    events = []
+    superresolve = super_resolution.superresolve_file
+    recognize = moss_asr.transcribe_clip_moss
+    enhance_clip = enhance.enhance_file
+
+    def track_sr(*args, **kwargs):
+        events.append("sr")
+        return superresolve(*args, **kwargs)
+
+    def wait_at_asr(cfg, source, **kwargs):
+        events.append("moss")
+        recognizing.set()
+        assert resume.wait(15)
+        assert sf.info(source).samplerate == 16000
+        return recognize(cfg, source, **kwargs)
+
+    def track_enhance(*args, **kwargs):
+        events.append("enhance")
+        return enhance_clip(*args, **kwargs)
+
+    monkeypatch.setattr(super_resolution, "superresolve_file", track_sr)
+    monkeypatch.setattr(moss_asr, "transcribe_clip_moss", wait_at_asr)
+    monkeypatch.setattr(enhance, "enhance_file", track_enhance)
+    response = client.post(route, json=request)
+    assert response.status_code == 202, response.text
+    try:
+        assert recognizing.wait(15)
+        assert client.get(f"/api/tasks/{tid}/result").json()["segments"] == result["segments"]
+        assert ws.resolve(segment["audio_file"]).read_bytes() == old_audio
+    finally:
+        resume.set()
+
+    operation = wait_for_operation(client, response.json()["op_id"])
+    assert operation["status"] == "done", operation
+    assert events == ["sr", "moss", "enhance"]
+    updated = {
+        s["segment_id"]: s for s in client.get(f"/api/tasks/{tid}/result").json()["segments"]
+    }
+    new_segment, new_silence = updated[segment["segment_id"]], updated[silence["segment_id"]]
+    assert new_segment["end_ms"] == new_silence["start_ms"] == request["end_ms"]
+    assert new_segment["speaker_id"] == segment["speaker_id"]
+    assert new_silence["end_ms"] == silence["end_ms"]
+    assert new_silence["file_rev"] != silence["file_rev"]
+    assert client.get(f"/api/tasks/{tid}").json()["options"] == task_options
+
+
+def test_reprocess_with_all_effects_off_serves_original_clip(client, sample_wav, tmp_path, monkeypatch):
+    tid, _, result = upload(client, sample_wav, {"pre_enhance": True})
+    assert client.get("/api/config").json()["segment_reprocess_options"] is True
+    segment = next(s for s in result["segments"] if s["speaker_id"])
+    route = f"/api/tasks/{tid}/segments/{segment['segment_id']}"
+    cfg = client.app.state.aivlog.cfg
+    raw, expected = tmp_path / "raw.wav", tmp_path / "expected.mp3"
+    ffmpeg_utils.cut_wav(
+        cfg, sample_wav, raw, start_ms=segment["start_ms"], end_ms=segment["end_ms"],
+    )
+    ffmpeg_utils.encode_mp3(cfg, raw, expected)
+    before = client.get(segment["audio_url"]).content
+    assert before != expected.read_bytes()
+
+    def unexpected_effect(*args, **kwargs):
+        raise AssertionError("an effect ran despite all options being off")
+
+    monkeypatch.setattr(enhance, "enhance_file", unexpected_effect)
+    monkeypatch.setattr(super_resolution, "superresolve_file", unexpected_effect)
+    monkeypatch.setattr(loudness, "normalize_segment_wav", unexpected_effect)
+    options = {
+        f"{stage}_{effect}": False for stage in ("pre", "post")
+        for effect in ("enhance", "sr", "loudness")
+    }
+    response = client.post(f"{route}/reprocess", json={"options": options})
+    assert response.status_code == 202, response.text
+    operation = wait_for_operation(client, response.json()["op_id"])
+    assert operation["status"] == "done", operation
+    after = client.get(route).json()
+    assert after["audio_url"] != segment["audio_url"]
+    assert client.get(after["audio_url"]).content == expected.read_bytes()

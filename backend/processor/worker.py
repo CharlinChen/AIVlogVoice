@@ -12,9 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Config
-from backend.pipeline import (
-    splitter,
-)
+from backend.pipeline import ffmpeg_utils, splitter
 from backend.pipeline.errors import PipelineError
 from backend.pipeline.main_runner import active_stages, run_main_pipeline
 from backend.pipeline.models import ModelCache
@@ -22,6 +20,7 @@ from backend.pipeline.options import prepared_source, remaining_steps, resolve_t
 from backend.pipeline.reprocess import (
     apply_boundary_change,
     reprocess_segment_clip,
+    validate_tail_extension,
 )
 from backend.services.progress import ProgressReporter
 from backend.services.speakers import ensure_speaker, recompute_speaker_counts
@@ -140,21 +139,27 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
         if segment is None:
             update_op(status="failed", error={"stage": "load", "message": "segment not found", "time": time.time()})
             return
+        original_bounds = payload.get("original_bounds")
+        if original_bounds is not None and tuple(original_bounds) != (segment["start_ms"], segment["end_ms"]):
+            _fail("片段边界已变化，请刷新后重新提交。")
+            return
         profile = cfg.profile()
         options = resolve_task_options(task, profile)
+        override = payload.get("options")
+        extension = payload.get("tail_extension_ms", 0)
         steps = remaining_steps(options)
         if steps is not None:
             profile["sr"]["enabled"] = options["post_sr"]
         start_ms = int(payload.get("start_ms", segment["start_ms"]))
         end_ms = int(payload.get("end_ms", segment["end_ms"]))
         source_rel = result.get("source_file") or task.get("source_path") or ""
-        if steps is not None:
+        if steps is not None and override is None:
             source_rel = prepared_source(options)
         audio_duration_ms = int(result.get("audio_duration_ms") or 0)
         update_op(status="running", stage="prepare", progress=2.0, start_ms=start_ms, end_ms=end_ms, error=None)
         ws.append_task_event("reprocess", "started", f"{segment_id} op={op_id} [{start_ms},{end_ms})")
 
-    engine = options["asr_engine"]
+    engine = (override or options)["asr_engine"]
     mgr = get_vllm_manager(cfg)
     if engine == "moss":
         mgr.mark_busy("reprocess")
@@ -167,10 +172,12 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
             temp_root = Path(tmp)
 
             def on_progress(v: float, msg: str | None = None) -> None:
-                stage = "asr" if (msg and "ASR" in msg) else "enhance"
+                stage = "encode" if v >= 0.85 else "asr" if v >= 0.7 else "enhance"
                 update_op(stage=stage, progress=round(v * 100.0, 1))
 
             try:
+                if extension:
+                    validate_tail_extension(result, segment, start_ms, end_ms, extension)
                 clip = reprocess_segment_clip(
                     ws,
                     cfg,
@@ -183,12 +190,16 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
                     enhance=steps is None and bool(options["enhance"])
                     and (bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip())),
                     asr_engine=engine,
+                    processing=override,
                     progress_cb=on_progress,
                     temp_root=temp_root,
                 )
                 update_op(stage="encode", progress=88.0)
                 mp3_tmp = temp_root / "out.mp3"
-                if steps is not None or segment.get("speaker_id"):
+                if override is not None:
+                    loud_stats = clip["loudness"]
+                    ffmpeg_utils.encode_mp3(cfg, clip["processed_wav"], mp3_tmp)
+                elif steps is not None or segment.get("speaker_id"):
                     loud_stats = splitter.process_segment_audio(
                         cfg, ws, ctx.models, profile, ws.resolve_existing(source_rel),
                         segment_id=segment_id, start_ms=start_ms, end_ms=end_ms,
@@ -208,8 +219,11 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
                     result = ws.read_result()
                     if not isinstance(result, dict):
                         raise PipelineError("commit", "result.json missing at commit")
-                    if not any(s.get("segment_id") == segment_id for s in result.get("segments") or []):
+                    current = next((s for s in result.get("segments") or [] if s["segment_id"] == segment_id), None)
+                    if current is None:
                         raise PipelineError("commit", "segment disappeared during reprocess")
+                    if extension:
+                        validate_tail_extension(result, current, start_ms, end_ms, extension)
                     _commit_reprocess(
                         ws, cfg, ctx, result, segment_id=segment_id,
                         start_ms=start_ms, end_ms=end_ms, clip=clip,
@@ -274,27 +288,30 @@ def _commit_reprocess(
         raise PipelineError("validate", "; ".join(issues[:5]))
 
     # render affected neighbor segments' mp3 into temp files (target mp3 already at mp3_tmp)
-    rendered: list[tuple[Path, dict[str, Any]]] = []
-    profile = cfg.profile()
-    options = resolve_task_options(ws.read_task(), profile)
-    steps = remaining_steps(options)
-    if steps is not None:
-        profile["sr"]["enabled"] = options["post_sr"]
-        source_wav = ws.resolve_existing(prepared_source(options))
-    else:
-        source_wav = splitter.select_split_source(ws, cfg, _split_state_from_manifest(ws))
-    for aff in affected:
+    rendered = [(mp3_tmp, seg)]
+    neighbors = [aff for aff in affected if aff["segment_id"] != segment_id]
+    if neighbors:
+        profile = cfg.profile()
+        options = resolve_task_options(ws.read_task(), profile)
+        steps = remaining_steps(options)
+        if steps is not None:
+            profile["sr"]["enabled"] = options["post_sr"]
+            source_wav = ws.resolve_existing(prepared_source(options))
+        else:
+            source_wav = splitter.select_split_source(ws, cfg, _split_state_from_manifest(ws))
+    for aff in neighbors:
         aff_id = aff["segment_id"]
-        if aff_id == segment_id:
-            rendered.append((mp3_tmp, aff))
-            continue
         out_tmp = temp_root / f"{aff_id}.mp3"
-        splitter.process_segment_audio(
+        stats = splitter.process_segment_audio(
             cfg, ws, ctx.models, profile, source_wav,
             segment_id=aff_id, start_ms=aff["start_ms"], end_ms=aff["end_ms"],
             kind=aff.get("kind", "non_speech"), speaker_id=aff.get("speaker_id"),
             out_path=out_tmp, steps=steps,
         )
+        aff["gain_db"] = stats["gain_db"]
+        aff["measured_lufs"] = stats["measured_lufs"]
+        aff["updated_at"] = now
+        aff["file_rev"] = int(now * 1000)
         rendered.append((out_tmp, aff))
 
     for s in new_result["segments"]:
@@ -308,6 +325,8 @@ def _commit_reprocess(
     # remove backups and stale files. On any failure restore the old files and
     # leave result.json untouched.
     backups: list[tuple[Path, Path]] = []  # (dst, backup_path)
+    created: list[Path] = []
+    staged: list[Path] = []
     try:
         for tmp_mp3, aff in rendered:
             dst = ws.resolve(aff["audio_file"])
@@ -316,7 +335,10 @@ def _commit_reprocess(
             if dst.is_file():
                 shutil.copyfile(dst, backup)
                 backups.append((dst, backup))
+            else:
+                created.append(dst)
             new_tmp = dst.with_name(dst.stem + ".commit.tmp.mp3")
+            staged.append(new_tmp)
             shutil.copyfile(tmp_mp3, new_tmp)
             os.replace(new_tmp, dst)
         final_issues = validate_result(new_result, ws)
@@ -330,12 +352,11 @@ def _commit_reprocess(
                     os.replace(backup, dst)
             except OSError:
                 logger.exception("failed to restore backup %s", backup)
-        for dst, backup in backups:
+        for path in (*created, *staged):
             try:
-                if backup.is_file():
-                    backup.unlink()
+                path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.exception("failed to remove %s during rollback", path)
         raise
     # success: cleanup backups and files that no longer belong to any segment
     for _, backup in backups:

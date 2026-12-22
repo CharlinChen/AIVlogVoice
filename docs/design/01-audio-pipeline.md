@@ -281,7 +281,11 @@ ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 
 触发：编辑页点击“重新处理该片段”，可微调 `start_ms/end_ms`（默认原片段边界）。后端校验：`0 <= start_ms < end_ms <= audio_duration_ms`、长度不超过 `reprocess.max_segment_ms`（默认 60000ms）、且新边界不得超出 `[原start_ms - reprocess.max_expand_ms, 原end_ms + reprocess.max_expand_ms]`（默认 5000ms），防止误改其他片段。
 
-流程（独立的高优先级任务 `SegmentReprocessJob`）：
+编辑页提交片段级选项时，后台从原始录音截取目标区间，依次执行选中的降噪增强、超分辨率和响度归一化。ASR 使用预处理结果的 16 kHz 单声道副本，按本次选择走 FunASR 或 MOSS。输出音频从预处理结果继续执行其余选中的后处理并编码为 MP3。音频、边界与新的 ASR 文本一起回写。
+
+工作区可暂存说话人片段尾部的 100 ms 扩展。重处理成功后，扩展后的结束时间与后一无语音段的起点同步更新。余下无语音会重新切片，完全被占用时移除该无语音片段。
+
+流程（独立的高优先级任务 `SegmentReprocessJob`，省略片段级选项的请求沿用任务处理链）：
 
 1. **切片**：从任务预处理结果（旧任务用原文件）切出 `[start_ms, end_ms]` 到 `work/raw_segments/<segment_id>_orig.wav`（保留原始多声道/采样率）。可按配置向前后扩展 `reprocess.context_pad_ms`（默认 0）以给增强模型上下文，但输出/时间戳只取目标区间。
 2. **转 16k**：生成单声道 16k WAV（ASR/增强输入）。

@@ -295,7 +295,7 @@ def run_main(job, ctx):
 | GET | `/api/tasks/{task_id}/segments/{segment_id}/audio` | Range 可选 | `audio/mpeg` 流 | 播放片段 |
 | PATCH | `/api/tasks/{task_id}/segments/{segment_id}` | `{text?, speaker_id?}` | 更新后的 Segment（含 `speakers`、`audio_url`） | 编辑保存 |
 | GET | `/api/tasks/{task_id}/segments/{segment_id}` | – | 单个 Segment（含 `speakers`、`audio_url`） | 编辑页回填/刷新 |
-| POST | `/api/tasks/{task_id}/segments/{segment_id}/reprocess` | `{start_ms?, end_ms?, text?, speaker_id?}` | 202 `{op_id}` | 原始片段重处理（高优先级入队） |
+| POST | `/api/tasks/{task_id}/segments/{segment_id}/reprocess` | `{start_ms?, end_ms?, options?, tail_extension_ms?}` | 202 `{op_id}` | 片段重处理（高优先级入队） |
 | GET | `/api/operations/{op_id}` | – | `{op_id, task_id, segment_id, status, stage, progress, error}` | 编辑页轮询 |
 | GET | `/api/tasks/{task_id}/speakers` | – | `[{speaker_id, display_name, count}]` | 说话人筛选/编辑下拉 |
 | POST | `/api/tasks/{task_id}/speakers` | `{speaker_id, display_name?}` | 201 | 新建说话人（可选） |
@@ -333,6 +333,8 @@ TaskDetail:
 - `GET /api/operations/{op_id}` 返回 `{op_id, task_id, segment_id, status, stage, progress, start_ms, end_ms, error, result, created_at, updated_at}`；`result` 含重处理后的 `text/kind/confidence/gain_db/start_ms/end_ms`。
 - `PATCH` 请求字段可选；`speaker_id` 允许 `null` 或字符串；若传入不存在的 speaker，服务端自动创建到 `speakers` 列表（`speaker_N` 编号或用户自定义名）。改动文本/说话人不会改变 `start_ms/end_ms`。
 - `POST reprocess`：`start_ms/end_ms` 省略时取片段当前值；若存在同片段运行中的操作返回 409；服务端入队后立即返回 `op_id`。
+- `options` 使用与上传同名的预处理、后处理和 ASR 字段，保存在操作记录中。提供此字段时从原始录音切片，按本次选项处理。省略时沿用任务处理链。
+- `tail_extension_ms` 以 100 ms 为单位，用于校验扩展只占用紧邻的无语音范围。校验在入队、执行和提交时进行，范围不足或已变化则拒绝提交。
 - `GET result` 返回时为每段附加 `audio_url`（`/api/tasks/{id}/segments/{seg}/audio?v=<file_rev>`）避免浏览器缓存旧 mp3；播放通过该 URL。`include_audio_urls=false` 时不附加。
 - 导出为同步操作（数据已齐），写入 `exports/` 后返回下载地址；同名文件覆盖（文件名带分钟级时间戳）。
 

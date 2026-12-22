@@ -110,10 +110,10 @@ work/moss/
   - `POST /api/moss/stop` → 202 `{state: "stopping"}`，停止后 `state="stopped"`（终止子进程树）。
 - 8GB 显存注意，补识别期间仍需同时容纳 vLLM 和降噪模型。`gpu_memory_utilization` 默认取 0.55。后处理的动态批量策略见 01 §9.3。
 
-## 4. 片段重处理（moss 引擎任务）
+## 4. 用 MOSS 重处理片段
 
-- 编辑页重处理沿用 01 §10：切任务预处理音轨 → 识别 → 依 01 §9 单独处理输出音频 → 回写。
-- ASR 步骤：任务 `asr_engine=moss` 时送 MOSS（单段音频、默认提示词、不带参考音频；vLLM 服务未运行则自动拉起）；返回各段文本按标点/空格拼接作为该片段 `text`，`confidence=null`，`kind` 按文本是否为空判定（有文本 `speech`，空文本 `non_speech`，不产生 `low_confidence`）；沿用原 `speaker_id`（不重跑说话人识别）。
+- 编辑页按 01 §10 从原始录音重新切片并执行所选处理。ASR 方案默认继承任务设置，可针对本次重处理选择 MOSS。
+- MOSS 一次识别一个片段，使用默认提示词。vLLM 服务按需启动。返回文本按标点和空格拼接，`confidence=null`，有文本时 `kind=speech`，空文本时 `kind=non_speech`。沿用片段的 `speaker_id`。
 - 显存：重处理期间不加载 FunASR；升采样 SR 的显存说明同 §3。
 
 ## 5. 失败与重试

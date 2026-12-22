@@ -151,6 +151,7 @@ export interface ExportMeta {
 
 export interface PublicConfig {
   processing_options?: boolean
+  segment_reprocess_options?: boolean
   model_profile: string
   profiles: string[]
   profile: {

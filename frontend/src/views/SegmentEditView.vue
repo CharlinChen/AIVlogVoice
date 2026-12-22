@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getOperation, getPublicConfig, getSegment, getTask, listSpeakers, patchSegment, reprocessSegment } from '../api/tasks'
-import type { Operation, PublicConfig, Segment, Speaker, TaskDetail } from '../types'
+import type { AsrEngine, Operation, PublicConfig, Segment, Speaker, TaskDetail, TaskOptions } from '../types'
 import { ApiError, errorMessage } from '../api/client'
 import { formatDurationMs, SPEAKER_ID_RE, speakerDisplay, STATUS_LABEL } from '../utils/format'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
@@ -29,6 +29,15 @@ const customSpeaker = ref('')
 
 const startMs = ref<number>(0)
 const endMs = ref<number>(0)
+const tailExtension = ref(0)
+const effects = [
+  { key: 'enhance', name: '降噪 + 人声增强' },
+  { key: 'sr', name: '超分辨率' },
+  { key: 'loudness', name: '响度归一化' },
+] as const
+const pre = reactive({ enhance: false, sr: false, loudness: false })
+const post = reactive({ enhance: true, sr: true, loudness: true })
+const asrEngine = ref<AsrEngine>('funasr')
 
 const saving = ref(false)
 const op = ref<Operation | null>(null)
@@ -63,12 +72,20 @@ function showToast(msg: string, error = false) {
   }, 3200)
 }
 
-function fillForm(seg: Segment) {
+function fillForm(seg: Segment, resetBounds = true) {
   text.value = seg.text || ''
   speakerChoice.value = seg.speaker_id === null ? '__NONE__' : seg.speaker_id
   customSpeaker.value = ''
-  startMs.value = seg.start_ms
-  endMs.value = seg.end_ms
+  if (resetBounds) {
+    startMs.value = seg.start_ms
+    endMs.value = seg.end_ms
+  }
+}
+
+function discardTailExtension() {
+  tailExtension.value = 0
+  endMs.value = segment.value?.end_ms ?? endMs.value
+  void router.replace({ query: {} })
 }
 
 async function loadAll() {
@@ -85,6 +102,26 @@ async function loadAll() {
     config.value = cfg
     fillForm(seg)
     loadError.value = null
+    const options = detail.options
+    pre.enhance = options?.pre_enhance ?? (
+      cfg.profile.enhance.enabled && (options?.enhance ?? true)
+    )
+    pre.sr = options?.pre_sr ?? false
+    pre.loudness = options?.pre_loudness ?? false
+    post.enhance = options?.post_enhance ?? true
+    post.sr = options?.post_sr ?? cfg.profile.sr.enabled
+    post.loudness = options?.post_loudness ?? (cfg.loudness.enabled !== false)
+    asrEngine.value = options?.asr_engine ?? 'funasr'
+    const extension = Number(route.query.extend)
+    if (Number.isSafeInteger(extension) && extension > 0 && extension % 100 === 0) {
+      if (Number(route.query.start) === seg.start_ms && Number(route.query.end) === seg.end_ms) {
+        tailExtension.value = extension
+        endMs.value += extension
+      } else {
+        discardTailExtension()
+        showToast('片段边界已变化，请重新选择尾部扩展。', true)
+      }
+    }
     // resume polling if an operation for this segment is active
     const active = (detail.operations || []).find(
       (o) => o.segment_id === segmentId.value && (o.status === 'queued' || o.status === 'running'),
@@ -99,13 +136,12 @@ async function loadAll() {
 }
 
 async function refreshSegment() {
-  try {
-    const seg = await getSegment(taskId.value, segmentId.value)
-    segment.value = seg
-    speakers.value = await listSpeakers(taskId.value)
-  } catch (err) {
-    showToast(errorMessage(err), true)
-  }
+  const [seg, spks] = await Promise.all([
+    getSegment(taskId.value, segmentId.value),
+    listSpeakers(taskId.value),
+  ])
+  segment.value = seg
+  speakers.value = spks
 }
 
 async function onSave() {
@@ -135,7 +171,7 @@ async function onSave() {
     const updated = await patchSegment(taskId.value, segmentId.value, body)
     segment.value = updated
     speakers.value = updated.speakers || speakers.value
-    fillForm(updated)
+    fillForm(updated, false)
     showToast('已保存修改')
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) showToast('该片段正在重新处理，请稍后再试', true)
@@ -152,11 +188,13 @@ function validateBounds(): string | null {
   if (startMs.value >= endMs.value) return '结束时间必须大于开始时间'
   const maxLen = maxSegmentMs.value
   if (maxLen > 0 && endMs.value - startMs.value > maxLen) return `片段长度不能超过 ${maxLen / 1000} 秒`
+  if (startMs.value < segment.value.start_ms - maxExpandMs.value
+    || endMs.value > segment.value.end_ms + maxExpandMs.value) return `片段外扩不能超过 ${maxExpandMs.value} ms`
   return null
 }
 
 async function onReprocess() {
-  if (!segment.value || busy.value) return
+  if (!segment.value || busy.value || !config.value?.segment_reprocess_options) return
   const boundsErr = validateBounds()
   if (boundsErr) {
     opError.value = boundsErr
@@ -167,14 +205,21 @@ async function onReprocess() {
   opError.value = null
   reprocessing.value = true
   try {
+    const options: TaskOptions = { asr_engine: asrEngine.value }
+    for (const { key } of effects) {
+      options[`pre_${key}`] = pre[key]
+      options[`post_${key}`] = pre[key] || post[key]
+    }
     const res = await reprocessSegment(taskId.value, segmentId.value, {
       start_ms: startMs.value,
       end_ms: endMs.value,
+      tail_extension_ms: tailExtension.value || undefined,
+      options,
     })
     pollOperation(res.op_id)
   } catch (err) {
     reprocessing.value = false
-    if (err instanceof ApiError && err.status === 409) opError.value = '该片段正在重新处理，请稍后再试'
+    if (err instanceof ApiError && err.code === 'segment_locked') opError.value = '该片段正在重新处理，请稍后再试'
     else opError.value = `提交重处理失败：${errorMessage(err)}`
   }
 }
@@ -186,10 +231,11 @@ function pollOperation(opId: string) {
       const current = await getOperation(opId)
       op.value = current
       if (current.status === 'done') {
+        await refreshSegment()
         reprocessing.value = false
         pollTimer = null
         opError.value = null
-        await refreshSegment()
+        if (tailExtension.value) discardTailExtension()
         if (segment.value) fillForm(segment.value)
         showToast('该片段已重新处理完成')
         return
@@ -300,25 +346,58 @@ onBeforeUnmount(() => {
 
       <section class="card reprocess-card">
         <h2>从原始录音重新处理此片段</h2>
-        <p class="muted small">
-          按任务的处理选项重新识别和生成该片段（可微调起止时间），不重新运行说话人聚类，
-          说话人沿用当前设置，可保存后手动纠正。若失败，原片段保持不变。
+        <p v-if="!config?.segment_reprocess_options" class="error-text">
+          当前后端版本无法应用片段处理选项。请重启 AIVlogVoice 服务后刷新此页。
         </p>
+        <p class="muted small">
+          按本页选项重新识别并生成音频。处理成功后保存片段边界、音频和文本。
+        </p>
+        <div v-if="tailExtension" class="row wrap">
+          <span>尾部 +{{ tailExtension }} ms · 待重新处理后保存</span>
+          <button type="button" :disabled="busy" @click="discardTailExtension">撤销扩展</button>
+        </div>
         <div class="bounds-row">
           <div>
             <label class="field" for="start-ms">开始 (ms)</label>
-            <input id="start-ms" v-model.number="startMs" type="number" min="0" :max="totalDuration" step="10" :disabled="busy" />
+            <input id="start-ms" v-model.number="startMs" type="number" min="0" :max="totalDuration" step="1" :disabled="busy || !!tailExtension" />
           </div>
           <div>
             <label class="field" for="end-ms">结束 (ms)</label>
-            <input id="end-ms" v-model.number="endMs" type="number" min="0" :max="totalDuration" step="10" :disabled="busy" />
+            <input id="end-ms" v-model.number="endMs" type="number" min="0" :max="totalDuration" step="1" :disabled="busy || !!tailExtension" />
           </div>
           <div class="muted small bounds-hint">
             原始音频总长 {{ totalDuration }} ms；单片段最长 {{ maxSegmentMs }} ms，微调外扩上限 ±{{ maxExpandMs }} ms
           </div>
         </div>
+        <fieldset :disabled="busy">
+          <legend>预处理（识别前）</legend>
+          <div class="row wrap">
+            <label v-for="{ key, name } in effects" :key="key">
+              <input v-model="pre[key]" type="checkbox" /> {{ name }}
+            </label>
+          </div>
+        </fieldset>
+        <fieldset :disabled="busy">
+          <legend>后处理（生成音频）</legend>
+          <div class="row wrap">
+            <label v-for="{ key, name } in effects" :key="key" :title="pre[key] ? '已在预处理完成' : undefined">
+              <input type="checkbox" :checked="pre[key] || post[key]" :disabled="pre[key]"
+                     @change="post[key] = ($event.target as HTMLInputElement).checked" /> {{ name }}
+            </label>
+          </div>
+        </fieldset>
+        <div class="row wrap">
+          <label for="asr-engine">ASR 方案</label>
+          <select id="asr-engine" v-model="asrEngine" :disabled="busy">
+            <option value="funasr">VAD+ASR（FunASR）</option>
+            <option value="moss" :disabled="config?.moss?.available === false">MOSS（MOSS-Transcribe-Diarize）</option>
+          </select>
+          <span v-if="config?.moss?.available === false" class="muted small">{{ config.moss.unavailable_reason }}</span>
+        </div>
         <div class="row">
-          <button class="primary" :disabled="busy" @click="onReprocess">
+          <button class="primary"
+                  :disabled="busy || !config?.segment_reprocess_options || (asrEngine === 'moss' && config?.moss?.available === false)"
+                  @click="onReprocess">
             {{ reprocessing ? '重新处理中…' : '从原始录音重新处理' }}
           </button>
           <span v-if="reprocessing && op" class="muted">
@@ -407,6 +486,17 @@ textarea {
 }
 .reprocess-card {
   border-color: #bfdbfe;
+}
+.reprocess-card fieldset {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0;
+  padding: 8px 12px;
+}
+.reprocess-card fieldset label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .meta-grid {
   display: grid;

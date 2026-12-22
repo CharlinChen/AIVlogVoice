@@ -100,7 +100,12 @@ export function patchSegment(taskId: string, segmentId: string, body: { text?: s
   })
 }
 
-export function reprocessSegment(taskId: string, segmentId: string, body: { start_ms?: number; end_ms?: number }): Promise<{ op_id: string; status: string }> {
+export function reprocessSegment(taskId: string, segmentId: string, body: {
+  start_ms?: number
+  end_ms?: number
+  tail_extension_ms?: number
+  options?: TaskOptions
+}): Promise<{ op_id: string; status: string }> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}/reprocess`, {
     method: 'POST',
     body: JSON.stringify(body),

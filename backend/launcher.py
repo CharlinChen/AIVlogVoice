@@ -72,10 +72,10 @@ def main():
                 raise ValueError("unknown service")
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"端口 {port} 被占用，无法确认服务身份。") from exc
+        if not config.get("segment_reprocess_options"):
+            raise RuntimeError("当前运行的是旧版后端。请先停止旧服务，再双击 start.bat 启用片段处理选项。")
         print("AIVlogVoice 已在运行。")
         open_page(url)
-        if not config.get("processing_options"):
-            raise RuntimeError("当前运行的是旧版后端。请先关闭旧服务，再双击 start.bat 启用新版处理选项。")
         return
 
     for key, name in (("bin", "ffmpeg"), ("ffprobe_bin", "ffprobe")):

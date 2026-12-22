@@ -319,6 +319,7 @@ def get_public_config(request: Request) -> dict[str, Any]:
     state = get_state(request)
     data = state.cfg.public_config()
     data["processing_options"] = True
+    data["segment_reprocess_options"] = True
     ok, reason = moss_available(state.cfg)
     data["moss"] = {
         "available": ok,

@@ -1,10 +1,4 @@
-"""Original-clip segment reprocessing and boundary repair (see docs/design/01 §10).
-
-Segment text/speaker edits live in services/speakers.py; this module owns the
-"cut from original audio, re-run (enhance for speaker segments) + ASR, rewrite
-segment" pipeline. Upsampling to 48 kHz happens later in the output encode step
-(splitter.render_segment_audio), not before ASR.
-"""
+"""Original-clip segment reprocessing and boundary repair (docs/design/01 §10)."""
 from __future__ import annotations
 
 import logging
@@ -19,12 +13,17 @@ from backend.pipeline import (
     asr as asr_stage,
     enhance as enhance_stage,
     ffmpeg_utils,
+    loudness,
+    offsets,
     splitter,
+    super_resolution,
 )
 from backend.pipeline.errors import PipelineError
+from backend.pipeline.options import remaining_steps
 from backend.services.workspace import Workspace, WorkspaceError
 
 logger = logging.getLogger(__name__)
+TAIL_STEP_MS = 100
 
 
 # ---------------------------------------------------------------- reprocess
@@ -54,6 +53,68 @@ def validate_reprocess_bounds(
         )
 
 
+def validate_tail_extension(
+    result: dict[str, Any], target: dict[str, Any], start_ms: int, end_ms: int, extension_ms: int
+) -> None:
+    segments = result["segments"]
+    index = segments.index(target)
+    neighbor = segments[index + 1] if index + 1 < len(segments) else None
+    if (
+        not target.get("speaker_id")
+        or start_ms != target["start_ms"]
+        or end_ms != target["end_ms"] + extension_ms
+        or not neighbor
+        or neighbor.get("speaker_id")
+        or neighbor["kind"] != "non_speech"
+        or neighbor.get("text", "").strip()
+        or neighbor["start_ms"] != target["end_ms"]
+        or neighbor["end_ms"] < end_ms
+    ):
+        raise WorkspaceError("相邻无语音片段已变化或时长不足，请刷新后重试。", 409, "tail_extension_unavailable")
+
+
+def _apply_clip_effects(
+    cfg: Config, profile: dict[str, Any], models: Any, source: Path,
+    steps: dict[str, bool], folder: Path,
+) -> tuple[Path, dict[str, Any] | None]:
+    folder.mkdir(exist_ok=True)
+    current = source
+    if steps["enhance"]:
+        model = str(profile["enhance"].get("model") or "FRCRN_SE_16K")
+        model_input, enhanced = folder / "enhance_input.wav", folder / "enhanced.wav"
+        ffmpeg_utils.to_wav_mono(cfg, current, model_input, sample_rate=enhance_stage.enhance_sample_rate(model))
+        enhance_stage.enhance_file(cfg, models, model_input, enhanced, model_name=model)
+        current = enhanced
+    if steps["sr"]:
+        sr = profile["sr"]
+        input_rate = int(sr.get("input_sr") or 16000)
+        sr_input, upsampled = folder / "sr_input.wav", folder / "upsampled.wav"
+        ffmpeg_utils.to_wav_mono(cfg, current, sr_input, sample_rate=input_rate)
+        super_resolution.superresolve_file(
+            cfg, models, sr_input, upsampled,
+            model_name=str(sr.get("model") or "MossFormer2_SR_48K"),
+            input_sr=input_rate, output_sr=int(sr.get("output_sr") or 48000),
+        )
+        current = upsampled
+    stats = None
+    if steps["loudness"]:
+        normalized = folder / "normalized.wav"
+        stats = loudness.normalize_segment_wav(cfg, current, normalized, kind="speech", enabled=True)
+        current = normalized
+    return current, stats
+
+
+def _align_clip(source: Path, target: Path, duration_ms: int) -> Path:
+    info = sf.info(source)
+    expected = round(duration_ms * info.samplerate / 1000)
+    if info.frames == expected:
+        return source
+    samples, rate = sf.read(source, dtype="float32")
+    samples, _ = offsets.align_audio_length(samples, expected, stage="segment reprocess")
+    sf.write(target, samples, rate)
+    return target
+
+
 def reprocess_segment_clip(
     ws: Workspace,
     cfg: Config,
@@ -66,22 +127,18 @@ def reprocess_segment_clip(
     audio_duration_ms: int,
     enhance: bool = True,
     asr_engine: str = "funasr",
+    processing: dict[str, Any] | None = None,
     progress_cb=None,
     temp_root: Path,
 ) -> dict[str, Any]:
-    """Run the per-segment reprocess audio chain: cut original -> 16k -> (enhance) -> ASR.
-
-    ``enhance`` is True only for speaker segments (a segment with a speaker_id or
-    judged as speech); background/non-speech segments skip denoising. Output is a
-    16 kHz WAV (``processed_wav``); upsampling to 48 kHz happens at encode time.
-    """
+    """Recognize the selected interval and return a WAV for the output encoder."""
     asr_cfg = profile["asr"]
     enh_cfg = profile["enhance"]
-    sr_cfg = profile["sr"]
-    pad_ms = max(0, int(cfg.reprocess.get("context_pad_ms", 0)))
+    pad_ms = max(0, int(cfg.reprocess.get("context_pad_ms", 0))) if processing is None else 0
     cut_start = max(0, start_ms - pad_ms)
     cut_end = min(audio_duration_ms, end_ms + pad_ms)
     lead_pad = start_ms - cut_start
+    duration_ms = end_ms - start_ms
 
     def _p(v: float, msg: str | None = None) -> None:
         if progress_cb:
@@ -93,15 +150,24 @@ def reprocess_segment_clip(
     ffmpeg_utils.cut_wav(
         cfg, source, raw_orig,
         start_ms=cut_start, end_ms=cut_end,
-        sample_rate=None, channels=2,
+        sample_rate=None, channels=2 if processing is None else 1,
     )
-    _p(0.12, "生成 16k 单声道")
-    wav16 = temp_root / "clip_16k.wav"
-    ffmpeg_utils.to_wav_mono(cfg, raw_orig, wav16, sample_rate=16000)
-
-    # --- enhance (speaker segments only)
-    current = wav16
-    if enhance and enh_cfg.get("enabled"):
+    current = raw_orig
+    stats = None
+    if processing is not None:
+        _p(0.2, "片段预处理")
+        current, stats = _apply_clip_effects(
+            cfg, profile, models, raw_orig,
+            {name: processing[f"pre_{name}"] for name in ("enhance", "sr", "loudness")},
+            temp_root / "pre",
+        )
+        current = _align_clip(current, temp_root / "pre_aligned.wav", duration_ms)
+    else:
+        _p(0.12, "生成 16k 单声道")
+        wav16 = temp_root / "clip_16k.wav"
+        ffmpeg_utils.to_wav_mono(cfg, raw_orig, wav16, sample_rate=16000)
+        current = wav16
+    if processing is None and enhance and enh_cfg.get("enabled"):
         _p(0.2, "降噪增强")
         model_name = str(enh_cfg.get("model") or "FRCRN_SE_16K")
         out_sr = enhance_stage.enhance_sample_rate(model_name)
@@ -110,7 +176,7 @@ def reprocess_segment_clip(
             ffmpeg_utils.to_wav_mono(cfg, raw_orig, wav48, sample_rate=48000)
             enh_in = wav48
         else:
-            enh_in = wav16
+            enh_in = current
         enh_wav = temp_root / "clip_enhanced.wav"
         enhance_stage.enhance_file(cfg, models, enh_in, enh_wav, model_name=model_name)
         # ASR always consumes 16 kHz audio
@@ -125,11 +191,14 @@ def reprocess_segment_clip(
     # --- ASR (moss engine: single clip via vLLM; otherwise FunASR without clustering)
     _p(0.7, "ASR 识别（不重跑说话人聚类）")
     asr_input = current
+    if processing is not None and _wav_sr(current) != 16000:
+        asr_input = temp_root / "asr_16k.wav"
+        ffmpeg_utils.to_wav_mono(cfg, current, asr_input, sample_rate=16000)
     if asr_engine == "moss":
         from backend.pipeline import moss_asr
 
         _p(0.72, "MOSS 识别")
-        clip_res = moss_asr.transcribe_clip_moss(cfg, asr_input, duration_ms=max(1, end_ms - start_ms))
+        clip_res = moss_asr.transcribe_clip_moss(cfg, asr_input, duration_ms=duration_ms)
         text = str(clip_res.get("text") or "").strip()
         confidence = None
         kind = "speech" if text else "non_speech"
@@ -182,7 +251,18 @@ def reprocess_segment_clip(
         else:
             kind = "low_confidence" if vad_regions else "non_speech"
 
-    # --- trim pad and write 16 kHz processed wav for loudness/encode (SR happens there)
+    if processing is not None:
+        steps = remaining_steps(processing)
+        assert steps is not None
+        _p(0.85, "片段后处理")
+        current, post_stats = _apply_clip_effects(cfg, profile, models, current, steps, temp_root / "post")
+        current = _align_clip(current, temp_root / "post_aligned.wav", duration_ms)
+        return {
+            "text": text, "confidence": confidence, "kind": kind, "processed_wav": current,
+            "loudness": post_stats or stats or {"gain_db": 0.0, "measured_lufs": None},
+        }
+
+    # Trim context padding for the legacy processing path.
     _p(0.85, "响度归一与编码")
     target_wav = temp_root / "clip_target.wav"
     clip_end_ms = max(1, end_ms - cut_start)
