@@ -31,6 +31,40 @@ def upload(client, sample_wav, fields):
     return tid, task["options"], client.get(f"/api/tasks/{tid}/result").json()
 
 
+def test_retry_reuses_prepared_audio_and_completed_outputs(client, sample_wav, monkeypatch):
+    from backend.pipeline import ffmpeg_utils
+
+    fields = {f"pre_{fx}": "true" for fx in ("enhance", "sr", "loudness")}
+    tid, _, result = upload(client, sample_wav, fields)
+    manager = client.app.state.aivlog.manager
+    ws = manager.get(tid)
+    prepared = ws.work_dir / "audio_normalized.wav"
+    before = prepared.stat().st_mtime_ns
+    segments = result["segments"]
+    assert len(segments) > 1
+    encoded = []
+    encode = ffmpeg_utils.encode_mp3
+
+    def tracked(cfg, wav, dst, **kwargs):
+        encoded.append(dst.name)
+        return encode(cfg, wav, dst, **kwargs)
+
+    monkeypatch.setattr(ffmpeg_utils, "encode_mp3", tracked)
+    with manager.lock_for(tid):
+        ws.resolve(segments[-1]["audio_file"]).unlink()
+        task = ws.read_task()
+        task["status"] = "interrupted"
+        ws.save_task(task)
+    client.post(f"/api/tasks/{tid}/retry").raise_for_status()
+    assert wait_for_task(client, tid)["status"] == "done"
+    assert prepared.stat().st_mtime_ns == before
+    assert encoded == [segments[-1]["segment_id"] + ".tmp.mp3"]
+    after = client.get(f"/api/tasks/{tid}/result").json()["segments"]
+    for old, new in zip(segments[:-1], after[:-1], strict=True):
+        for key in ("file_rev", "gain_db", "measured_lufs", "start_ms", "end_ms"):
+            assert old[key] == new[key]
+
+
 def test_preprocessing_is_inherited(client, sample_wav, monkeypatch):
     events = []
     def spy(module, name):

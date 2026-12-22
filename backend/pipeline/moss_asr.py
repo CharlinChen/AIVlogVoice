@@ -15,6 +15,7 @@ import logging
 import math
 import shutil
 import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -488,8 +489,51 @@ def _write_chunk_wav(
     sf.write(str(dst_wav), arr, SAMPLE_RATE, subtype="PCM_16")
 
 
+@dataclass(frozen=True)
+class RecoverySlot:
+    index: int
+    original_ms: int
+    start_ms: int
+    end_ms: int
+
+    @property
+    def duration(self):
+        return self.end_ms - self.start_ms
+
+
+def plan_recovery_batches(segments, indices, budget_ms=DEFAULT_CHUNK_MS):
+    """Keep each gap intact. An oversized singleton uses normal MOSS chunking."""
+    batch = []
+    for i in indices:
+        gap = segments[i]
+        duration = gap["end_ms"] - gap["start_ms"]
+        start = ((batch[-1].end_ms + 1999) // 1000) * 1000 if batch else 0
+        if batch and start + duration > budget_ms:
+            yield batch
+            batch, start = [], 0
+        batch.append(RecoverySlot(i, gap["start_ms"], start, start + duration))
+    if batch:
+        yield batch
+
+
+def _filter_batch(raw, prefix_ms, slots, retry):
+    """Clip padding before speaker mapping. Never learn a reference from a mixed sentence."""
+    accepted = []
+    for row in raw:
+        start, end = row["start_ms"] - prefix_ms, row["end_ms"] - prefix_ms
+        hits = [s for s in slots if start < s.end_ms and end > s.start_ms]
+        if len(hits) > 1:
+            retry.update(s.index for s in hits)
+        elif hits:
+            s = hits[0]
+            accepted.append((s.index, dict(row, start_ms=max(start, s.start_ms) + prefix_ms,
+                                           end_ms=min(end, s.end_ms) + prefix_ms)))
+    return [row for i, row in accepted if i not in retry]
+
+
 def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
-                      mapper, ref_paths, progress=None, *, recovery=False):
+                      mapper, ref_paths, progress=None, *, recovery=False, cached=None,
+                      slots=None, retry=None):
     """Transcribe one file on its local timeline, sharing references across files."""
     moss_cfg = _moss_cfg(cfg)
     chunk_ms = int(moss_cfg.get("chunk_ms", DEFAULT_CHUNK_MS))
@@ -527,13 +571,6 @@ def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
             prompt = None
 
         chunk_wav = moss_work / "chunks" / f"chunk_{k:04d}.wav"
-        _write_chunk_wav(
-            chunk_wav,
-            moss_input,
-            prefix=prefix,
-            start_ms=chunk["start_ms"],
-            end_ms=chunk["end_ms"],
-        )
         chunk_ctx = {
             **chunk,
             "ref_total_ms": ref_total_ms,
@@ -541,8 +578,13 @@ def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
             "ref_speakers": list(ordered_refs),
             "prompt": prompt,
         }
-        response = transcribe_chunk(cfg, base_url, chunk_ctx, chunk_wav, prompt=prompt)
-        write_json_atomic(moss_work / "responses" / f"chunk_{k:04d}.json", response)
+        if cached is not None:
+            response = cached[k]
+        else:
+            _write_chunk_wav(chunk_wav, moss_input, prefix=prefix,
+                             start_ms=chunk["start_ms"], end_ms=chunk["end_ms"])
+            response = transcribe_chunk(cfg, base_url, chunk_ctx, chunk_wav, prompt=prompt)
+            write_json_atomic(moss_work / "responses" / f"chunk_{k:04d}.json", response)
         if recovery and isinstance(response.get("segments"), list):
             response = {"segments": [r for r in response["segments"] if isinstance(r, dict)
                                      and str(r.get("speaker") or "").strip()]}
@@ -551,6 +593,8 @@ def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
         if recovery:  # recovery clips must stay within the original gap
             raw_segments = [r for r in raw_segments
                             if ref_total_ms <= r["start_ms"] < ref_total_ms + chunk["end_ms"] - chunk["start_ms"]]
+            if slots:
+                raw_segments = _filter_batch(raw_segments, ref_total_ms, slots, retry)
         labels_in_order: list[str] = []
         for seg in raw_segments:
             # labels inside the reference prefix are dropped; skip them for mapping order
@@ -582,6 +626,9 @@ def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
             if picked is None:
                 continue
             dst = moss_work / "refs" / f"{gid}.wav"
+            if cached is not None and dst.is_file():
+                ref_paths[gid] = dst
+                continue
             span = _cut_reference(
                 moss_input,
                 dst,
@@ -607,6 +654,8 @@ def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
             write_json_atomic(moss_work / "refs" / "meta.json", refs_meta)
 
     merged = merge_chunk_segments(chunks, per_chunk_segments)
+    if cached is not None:
+        return merged
     write_json_atomic(
         moss_work / "chunk_meta.json",
         [{"index": c["index"], "start_ms": c["start_ms"], "end_ms": c["end_ms"],
@@ -660,61 +709,178 @@ def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: 
     progress.update(1.0, f"MOSS ASR 完成 ({len(sentences)} 句)")
 
 
+def _cached_gap(folder, wav, duration, refs):
+    """Reuse only complete single-chunk responses with matching speaker context."""
+    meta = read_json(folder / "chunk_meta.json")
+    if not isinstance(meta, list) or len(meta) != 1 or not isinstance(meta[0], dict):
+        return None
+    chunk = meta[0]
+    if (chunk.get("start_ms") != 0 or chunk.get("end_ms") != duration
+            or chunk.get("ref_speakers") != list(refs)):
+        return None
+    try:
+        info = sf.info(wav)
+    except (OSError, RuntimeError):
+        return None
+    if info.samplerate != SAMPLE_RATE or info.frames != _ms_to_samples(duration):
+        return None
+    response = read_json(folder / "responses/chunk_0000.json")
+    return [response] if isinstance(response, dict) else None
+
+
+def _merge_recovery_audio(wav, slots, clips):
+    samples = np.zeros(_ms_to_samples(slots[-1].end_ms), dtype=np.float32)
+    for slot in slots:
+        audio = _read_wav_16k(clips[slot.index])
+        if len(audio) != _ms_to_samples(slot.duration):
+            raise ValueError(f"invalid recovery clip length: {slot.index}")
+        samples[_ms_to_samples(slot.start_ms):_ms_to_samples(slot.end_ms)] = audio
+    sf.write(wav, samples, SAMPLE_RATE, subtype="PCM_16")
+
+
 def recover_gaps(ws, progress, cfg, state, segments):
-    """Replace only first-pass gaps. Commit new references only after successful recognition."""
+    """Enhance separately, transcribe packed batches and restore each original gap."""
     options = _moss_cfg(cfg).get("recovery", {})
-    candidates = {i for i, seg in enumerate(segments) if seg.get("speaker_id") is None
-                  and seg["end_ms"] - seg["start_ms"] >= options.get("min_ms", 500)}
+    candidates = [i for i, seg in enumerate(segments) if seg.get("speaker_id") is None
+                  and seg["end_ms"] - seg["start_ms"] >= options.get("min_ms", 500)]
     if not candidates:
         return segments
-    state["moss_recovery"] = True
     root = ws.work_dir / "moss"
     refs = {r["speaker_id"]: ws.resolve(r["path"]) for r in read_json(root / "refs/meta.json", [])}
     known = set(refs) | {s["speaker_id"] for s in segments if s.get("speaker_id")}
     next_id = 1 + max((int(s[8:]) for s in known if s.startswith("speaker_") and s[8:].isdigit()), default=-1)
     refs = {key: path for key, path in refs.items() if path.is_file()}
-    result = []
     limit = int(cfg.pipeline.get("max_segments", 5000))
-    done = 0
-    for i, gap in enumerate(segments):
-        if i not in candidates:
-            result.append(gap)
-            continue
-        progress.update(done / len(candidates), f"MOSS 放大降噪补识别 {done + 1}/{len(candidates)}")
-        done += 1
-        folder = root / "recovery" / str(i)
-        try:
+    count = len(segments)
+    replacements = {}
+    clips = {}
+    resume = bool(state.get("resume_moss"))
+    sr = enhance.enhance_sample_rate(state["profile"]["enhance"]["model"])
+    clean_name = "clean.wav" if sr == SAMPLE_RATE else "clean_16k.wav"
+
+    def failed(i, exc):
+        logger.exception("MOSS recovery failed at %s", i)
+        ws.append_task_event("normalize+contiguity", "moss_recovery_failed", f"{i}: {exc}")
+
+    def recognize(folder, slots, *, legacy=None):
+        nonlocal refs, next_id, count
+        duration = slots[-1].end_ms
+        packed = len(slots) > 1
+        wav = folder / "merged.wav" if packed else clips[slots[0].index]
+        manifest = folder / "layout.json"
+        layout = {
+            "slots": [asdict(s) for s in slots],
+            "clips": [clips[s.index].stat().st_mtime_ns for s in slots],
+            "references": [[key, ws.rel(path), path.stat().st_mtime_ns] for key, path in refs.items()],
+            "next_id": next_id,
+        }
+        cached = legacy
+        if resume and cached is None and read_json(manifest) == layout:
+            cached = _cached_gap(folder, wav, duration, refs)
+        url = None
+        if cached is None:
             (folder / "responses").mkdir(parents=True, exist_ok=True)
-            wav = enhance.enhance_speaker_interval(
-                ws, cfg, state["models"], state["profile"], gap["start_ms"], gap["end_ms"], folder
-            )
-            mapper = SpeakerMapper()
-            mapper.ref_speakers = list(refs)
-            mapper.next_index = next_id
-            paths = refs.copy()
-            duration = gap["end_ms"] - gap["start_ms"]
+            manifest.unlink(missing_ok=True)
+            if packed:
+                _merge_recovery_audio(wav, slots, clips)
             url = "fake://moss" if cfg.fake_models else get_vllm_manager(cfg).ensure_running()
-            sentences = _transcribe_audio(ws, cfg, folder, wav, duration, url, mapper, paths, recovery=True)
+        mapper = SpeakerMapper()
+        mapper.ref_speakers = list(refs)
+        mapper.next_index = next_id
+        paths = refs.copy()
+        retry = set()
+        sentences = _transcribe_audio(ws, cfg, folder, wav, duration, url, mapper, paths,
+                                      recovery=True, cached=cached, slots=slots if packed else None,
+                                      retry=retry)
+        accepted = {}
+        for slot in slots:
+            if slot.index in retry:
+                continue
+            local = [dict(row, start_ms=row["start_ms"] - slot.start_ms,
+                          end_ms=min(row["end_ms"], slot.end_ms) - slot.start_ms)
+                     for row in sentences if slot.start_ms <= row["start_ms"] < slot.end_ms]
             parts, _ = contiguity.build_contiguous_segments(
-                sentences, audio_duration_ms=duration, bridge_gap_ms=0, max_segments=0,
+                local, audio_duration_ms=slot.duration, bridge_gap_ms=0, max_segments=0,
                 min_non_speech_ms=int(cfg.pipeline.get("min_non_speech_ms", 100)))
             if not any(p.get("speaker_id") for p in parts):
-                result.append(gap)
                 continue
-            if limit > 0 and len(result) + len(parts) + len(segments) - i - 1 > limit:
-                raise ValueError("recovery would exceed max_segments")
             for part in parts:
                 start, end = part["start_ms"], part["end_ms"]
                 if part.get("speaker_id"):
-                    part["_recovered_audio"] = (wav, start, end)
-                part["start_ms"], part["end_ms"] = offsets.apply_offset(start, end, gap["start_ms"])
-            result.extend(parts)
+                    part["_recovered_audio"] = (clips[slot.index], start, end)
+                part["start_ms"], part["end_ms"] = offsets.apply_offset(start, end, slot.original_ms)
+            accepted[slot.index] = parts
+        added = sum(len(parts) - 1 for parts in accepted.values())
+        if limit > 0 and count + added > limit:
+            raise ValueError("recovery would exceed max_segments")
+        if cached is None:
+            write_json_atomic(manifest, layout)
+        if accepted:
+            count += added
+            replacements.update(accepted)
             refs, next_id = paths, mapper.next_index
+        return retry
+
+    # Jobs started before batching have a contiguous prefix of per-gap checkpoints.
+    done = 0
+    if resume:
+        for i in candidates:
+            gap = segments[i]
+            folder = root / "recovery" / str(i)
+            duration = gap["end_ms"] - gap["start_ms"]
+            cached = _cached_gap(folder, folder / clean_name, duration, refs)
+            if cached is None:
+                break
+            clips[i] = folder / clean_name
+            try:
+                recognize(folder, [RecoverySlot(i, gap["start_ms"], 0, duration)], legacy=cached)
+            except Exception:
+                logger.exception("Invalid legacy MOSS checkpoint %s", i)
+                break
+            done += 1
+
+    budget = min(DEFAULT_CHUNK_MS, int(_moss_cfg(cfg).get("chunk_ms", DEFAULT_CHUNK_MS)))
+    batches = list(plan_recovery_batches(segments, candidates[done:], budget))
+    for number, batch in enumerate(batches, 1):
+        label = f"MOSS 第 {number}/{len(batches)} 批"
+        folder = root / "recovery_batches" / str(batch[0].index)
+        ready = []
+        for slot in batch:
+            i = slot.index
+            progress.update(done / len(candidates), f"{label} 放大降噪 {done + 1}/{len(candidates)}")
+            done += 1
+            target = root / "recovery" / str(i)
+            marker = target / "prepared.json"
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                clean = target / clean_name
+                stamp = [slot.original_ms, slot.duration]
+                if not (resume and clean.is_file() and read_json(marker) == stamp + [clean.stat().st_mtime_ns]):
+                    clean = enhance.enhance_speaker_interval(
+                        ws, cfg, state["models"], state["profile"], slot.original_ms,
+                        slot.original_ms + slot.duration, target)
+                    write_json_atomic(marker, stamp + [clean.stat().st_mtime_ns])
+                clips[i] = clean
+                ready.append(i)
+            except Exception as exc:
+                failed(i, exc)
+        if not ready:
+            continue
+        slots = next(plan_recovery_batches(segments, ready, budget))
+        progress.update((done - 0.5) / len(candidates), f"{label} 补识别（{len(slots)} 段）")
+        try:
+            retry = recognize(folder, slots)
         except Exception as exc:
-            logger.exception("MOSS recovery failed at %sms", gap["start_ms"])
-            ws.append_task_event("normalize+contiguity", "moss_recovery_failed", f"{i}: {exc}")
-            result.append(gap)
-    return result
+            failed(folder.name, exc)
+            retry = set(ready) if len(ready) > 1 else set()
+        for i in sorted(retry):
+            gap = segments[i]
+            single = RecoverySlot(i, gap["start_ms"], 0, gap["end_ms"] - gap["start_ms"])
+            try:
+                recognize(folder / f"retry_{i}", [single])
+            except Exception as exc:
+                failed(i, exc)
+    return [part for i, gap in enumerate(segments) for part in replacements.get(i, [gap])]
 
 
 # ---------------------------------------------------------------- reprocess support

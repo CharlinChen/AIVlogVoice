@@ -222,6 +222,94 @@ def test_moss_pipeline_in_fake_mode(client, sample_wav: Path):
     assert all({"text", "start_ms", "end_ms", "speaker_id"} <= set(s) for s in raw["sentences"])
 
 
+def test_moss_resume_skips_completed_gaps(client, sample_wav, monkeypatch):
+    from tests.conftest import wait_for_task
+
+    monkeypatch.setattr(moss_asr, "DEFAULT_CHUNK_MS", 3000)
+    calls = []
+
+    def transcribe(cfg, url, chunk, wav, *, prompt):
+        calls.append(chunk["end_ms"])
+        if len(calls) == 1:
+            return {"segments": [{"start": 1, "end": 6, "speaker": "S01", "text": "first"}]}
+        return {"segments": []}
+
+    monkeypatch.setattr(moss_asr, "transcribe_chunk", transcribe)
+    with sample_wav.open("rb") as audio:
+        r = client.post("/api/tasks", files={"file": ("resume.wav", audio, "audio/wav")},
+                        data={"enhance": "false", "asr_engine": "moss"})
+    tid = r.json()["task_id"]
+    assert wait_for_task(client, tid)["status"] == "done"
+    assert calls == [8000, 1000, 2000]
+    manager = client.app.state.aivlog.manager
+    ws = manager.get(tid)
+    with manager.lock_for(tid):
+        marker = ws.work_dir / "moss/recovery_batches/2/chunk_meta.json"
+        marker.write_text("[]", encoding="utf-8")
+        task = ws.read_task()
+        task["status"] = "interrupted"
+        ws.save_task(task)
+    client.post(f"/api/tasks/{tid}/retry").raise_for_status()
+    assert wait_for_task(client, tid)["status"] == "done"
+    assert calls == [8000, 1000, 2000, 2000]
+
+
+def test_recovery_layout_and_mixed_sentences():
+    gaps = [{"start_ms": 100, "end_ms": 100 + n} for n in (2300, 1500, 293000, 300001)]
+    batches = list(moss_asr.plan_recovery_batches(gaps, range(4)))
+    assert [[(s.start_ms, s.end_ms) for s in b] for b in batches] == [
+        [(0, 2300), (4000, 5500), (7000, 300000)], [(0, 300001)]]
+    retry = set()
+    rows = [{"start_ms": a + 5000, "end_ms": b + 5000}
+            for a, b in [(0, 100), (2100, 4300), (5600, 6700), (6900, 7200)]]
+    assert moss_asr._filter_batch(rows, 5000, batches[0], retry) == [
+        {"start_ms": 12000, "end_ms": 12200}]
+    assert retry == {0, 1}
+
+
+def test_moss_retries_only_mixed_slots_and_replays_batch(client, sample_wav, monkeypatch):
+    from tests.conftest import wait_for_task
+
+    calls = []
+
+    def transcribe(cfg, url, chunk, wav, *, prompt):
+        calls.append((chunk["end_ms"], chunk["ref_count"]))
+        t = chunk["ref_total_ms"] / 1000
+        if len(calls) == 1:
+            return {"segments": [
+                {"start": 1, "end": 2, "speaker": "S01", "text": "a"},
+                {"start": 3, "end": 6, "speaker": "S01", "text": "b"}]}
+        if len(calls) == 2:
+            return {"segments": [
+                {"start": t + .1, "end": t + 2.5, "speaker": "S03", "text": "mixed"},
+                {"start": t + 4, "end": t + 5, "speaker": "S02", "text": "valid"}]}
+        if len(calls) == 3:
+            raise RuntimeError("simulated recovery failure")
+        return {"segments": [{"start": t, "end": t + 1, "speaker": "S02", "text": "retry"}]}
+
+    monkeypatch.setattr(moss_asr, "transcribe_chunk", transcribe)
+    with sample_wav.open("rb") as audio:
+        r = client.post("/api/tasks", files={"file": ("mixed.wav", audio, "audio/wav")},
+                        data={"enhance": "false", "asr_engine": "moss"})
+    tid = r.json()["task_id"]
+    assert wait_for_task(client, tid)["status"] == "done"
+    assert calls == [(8000, 0), (6000, 1), (1000, 2), (1000, 2)]
+    segs = client.get(f"/api/tasks/{tid}/result").json()["segments"]
+    assert [(s["start_ms"], s["text"]) for s in segs] == [
+        (0, ""), (1000, "a"), (2000, "retry"), (3000, "b"), (6000, "valid"), (7000, "")]
+    assert segs[2]["speaker_id"] == segs[4]["speaker_id"] == "speaker_1"
+    manager = client.app.state.aivlog.manager
+    ws = manager.get(tid)
+    with manager.lock_for(tid):
+        task = ws.read_task()
+        task["status"] = "interrupted"
+        ws.save_task(task)
+    client.post(f"/api/tasks/{tid}/retry").raise_for_status()
+    assert wait_for_task(client, tid)["status"] == "done"
+    # Reuse the batch and the successful retry. Only the failed slot needs inference.
+    assert calls[4:] == [(1000, 2)]
+
+
 def test_upload_rejects_invalid_options(client, sample_wav: Path):
     with open(sample_wav, "rb") as f:
         r = client.post(
@@ -267,18 +355,20 @@ def test_moss_gap_recovery(client, sample_wav, monkeypatch):
                 {"start": .499, "end": 1, "speaker": "S01", "text": "first"},
                 {"start": 1.5, "end": 6, "speaker": "S01", "text": "second"},
             ]}
-        if len(calls) == 4:
+        if len(calls) == 3:
             # Manual ASR still receives the unboosted clip when preprocessing is off.
             assert .1 < np.abs(sf.read(wav)[0]).max() < .31
             return {"segments": [{"start": 0, "end": .501, "speaker": "S01", "text": "manual"}]}
-        if len(calls) == 3:
-            raise RuntimeError("simulated recovery failure")
         t = chunk["ref_total_ms"] / 1000
-        assert .8 < np.abs(sf.read(wav)[0][-8000:]).max() < 1
+        body = sf.read(wav)[0][int(t * 16000):]
+        assert .8 < np.abs(body[:8000]).max() < 1
+        assert not body[8000:32000].any()
         return {"segments": [
             {"start": 0, "end": .4, "speaker": "S01", "text": "prefix"},
             {"start": t, "end": t + .2, "speaker": "S01", "text": "known"},
             {"start": t + .2, "end": t + .7, "speaker": "S02", "text": "new"},
+            {"start": t + .8, "end": t + 1.3, "speaker": "S03", "text": "padding"},
+            {"start": t + 2.3, "end": t + 3.2, "speaker": "S02", "text": "later"},
         ]}
 
     monkeypatch.setattr(moss_asr, "transcribe_chunk", transcribe)
@@ -289,13 +379,14 @@ def test_moss_gap_recovery(client, sample_wav, monkeypatch):
     tid = r.json()["task_id"]
     assert wait_for_task(client, tid)["status"] == "done"
     segs = client.get(f"/api/tasks/{tid}/result").json()["segments"]
-    assert calls == [(8000, 0), (500, 1), (2000, 2)]
+    assert calls == [(8000, 0), (4000, 1)]
     assert [(s["start_ms"], s["end_ms"], s["speaker_id"], s["text"]) for s in segs] == [
         (0, 499, None, ""), (499, 1000, "speaker_0", "first"),
         (1000, 1200, "speaker_0", "known"), (1200, 1500, "speaker_1", "new"),
-        (1500, 6000, "speaker_0", "second"), (6000, 8000, None, "")]
+        (1500, 6000, "speaker_0", "second"), (6000, 6300, None, ""),
+        (6300, 7200, "speaker_1", "later"), (7200, 8000, None, "")]
     assert ("clean.wav", 0, 200) in cuts and ("clean.wav", 200, 500) in cuts
-    assert ("audio_original_16k.wav", 6000, 8000) in cuts
+    assert ("clean.wav", 300, 1200) in cuts
 
     # Two recovery attempts, then only first-pass speech needs fresh enhancement.
     assert chain == [
@@ -303,6 +394,7 @@ def test_moss_gap_recovery(client, sample_wav, monkeypatch):
         ("enhance", 501 * 16), ("sr", 501 * 16),
         ("sr", 200 * 16), ("sr", 300 * 16),
         ("enhance", 4500 * 16), ("sr", 4500 * 16),
+        ("sr", 900 * 16),
     ]
     chain.clear()
     sid = segs[1]["segment_id"]

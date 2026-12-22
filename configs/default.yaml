@@ -98,7 +98,7 @@ split:
     max_gain_db: 24
     peak_dbfs: -1
   source: enhanced                   # 无说话人片段音源，enhanced 或 original
-  concurrency: 4                     # 仅全程无说话人时并发切片
+  concurrency: 4                     # 后处理 CPU 并发数，GPU 按片段时长动态分批
 
 reprocess:
   max_segment_ms: 60000

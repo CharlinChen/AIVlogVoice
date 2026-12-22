@@ -88,9 +88,10 @@ work/moss/
 
 - 在连续化后、分配片段 ID 前扫描一次首轮时间轴。仅处理 `speaker_id=null` 且时长至少为 `moss.recovery.min_ms`（默认 500 ms）的片段。首轮 `enhance` 开关只影响整轨增强。
 - 按原始时间从降噪前的 WAV 取样，按管线增强分块和重叠配置处理。按共享配置 `split.speaker_gain` 对各块按峰值放大，目标 `peak_dbfs=-1`，最多增加 `max_gain_db=24` dB，不衰减已超过目标的信号。交给当前 profile 的 ClearerVoice 增强模型去噪，交叉淡化后以 16 kHz 送入 MOSS。
-- 沿用首轮分块和参考音频映射。补识别发现的新说话人加入后续参考池。去掉参考前缀后在片段内连续化，限制在原区间内，再换算到全局毫秒。新空隙不递归处理。
+- 增强后按首轮时间顺序合并，正文上限为 300 秒与 `moss.chunk_ms` 中较小者。首段从 0 开始，后续片段从上一段结束至少 1 秒后的第一个整数秒开始，中间补零。放不下就另开一批，单段超长时独立使用首轮分块逻辑。说话人参考前缀额外添加，每批更新参考池。
+- 去掉参考前缀后，丢弃纯填充区间的识别结果。只与一个片段相交的句子裁到该片段边界，跨多个片段的句子不参与参考映射，涉及的片段使用各自的增强音频单独重试。整批识别失败时逐段回退。各片段独立连续化，按“原始起点 + 批内时间 − 批内起点”还原到原始录音。新空隙不递归处理。
 - 补出的语音从处理后的 WAV 按局部时间切取，继续升采样、响度归一、编码。补跑不继承整轨音频，补出的语音视为已增强，按有效后处理选项执行超分和响度归一。首轮片段按 01 §9 处理。无有效结果、处理异常或超过片段数限制时保留原片段，异常写入任务事件。
-- `work/asr_raw.json` 保留首轮结果。补跑音频、分块、响应和参考音频保存在 `work/moss/recovery/<首轮片段下标>/`。重试复用首轮结果时重新执行补识别与切分。最终时间轴以 `result.json` 为准。
+- `work/asr_raw.json` 保留首轮结果。`work/moss/recovery/<首轮片段下标>/` 保存逐段增强音频和准备记录。`work/moss/recovery_batches/<首段下标>/` 保存合并音频、分块、响应、参考音频和 `layout.json`，单独重试写入其下的 `retry_<片段下标>/`。重试复用首轮结果时，先兼容旧版连续完成的单块逐段响应，再按批校验布局、增强音频和参考上下文，复用已完成的单块响应。切分重新执行，最终时间轴以 `result.json` 为准。
 
 ## 3. vLLM 服务生命周期（moss 引擎）
 
@@ -98,7 +99,7 @@ work/moss/
 - 启动环境：Windows 需 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`、`VLLM_CUDART_SO_PATH=<site-packages>/nvidia/cu13/bin/x86_64/cudart64_13.dll`（配置 `moss.vllm.cudart_path` 可覆盖）；子进程独立进程组启动，日志写 `data/logs/vllm.log`；`GET /health` 返回 200 为就绪。
 - 生命周期规则（`backend/services/vllm_server.py`，进程内单例 + `data/vllm_server.json` 记录 pid/base_url）：
   1. **MOSS 任务开始执行时**：服务未运行 → 自动拉起并等待就绪；已运行 → 复用。
-  2. 任务处理完成后**不销毁**（常驻，后续 MOSS 任务复用）。
+  2. 主任务补识别完成后，进入片段后处理前停止当前工作区管理的 vLLM，释放显存。若另有操作正在使用该服务，或服务由外部启动，则跳过。下次识别按需加载。
   3. 前端「停止 vLLM 服务」按钮 → `POST /api/moss/stop` 手动销毁。
   4. **方案切换**：开始执行 `asr_engine=funasr` 的任务时，若 vLLM 服务在运行 → 先销毁服务（释放显存）再执行 FunASR 管线（worker 串行执行，切换后的 FunASR 任务执行前完成销毁）。
   5. 有 MOSS 任务（主流程或重处理 operation）正在运行时，`POST /api/moss/stop` 返回 409 `moss_busy`。
@@ -107,7 +108,7 @@ work/moss/
 - API：
   - `GET /api/moss/status` → `{state: "stopped"|"starting"|"running"|"stopping", base_url, pid, model, error}`
   - `POST /api/moss/stop` → 202 `{state: "stopping"}`，停止后 `state="stopped"`（终止子进程树）。
-- 8GB 显存注意：vLLM 常驻占显存时 ClearerVoice 阶段（enhance、split 的逐片段 SR）可用显存减少；`gpu_memory_utilization` 默认取 0.55 为 ClearerVoice 预留；若显存不足按既有降级路径处理（SR 失败 `sr_skipped` 回退 ffmpeg 重采样；增强单块重试后失败则任务失败）。
+- 8GB 显存注意，补识别期间仍需同时容纳 vLLM 和降噪模型。`gpu_memory_utilization` 默认取 0.55。后处理的动态批量策略见 01 §9.3。
 
 ## 4. 片段重处理（moss 引擎任务）
 

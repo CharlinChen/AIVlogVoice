@@ -122,7 +122,7 @@ def _stage_fp(
     if stage == "asr" and options is not None:
         base["moss"] = cfg.moss
     if stage == "split":
-        base["speaker_output"] = "gain_enhance_sr_v1"
+        base["speaker_output"] = "gain_enhance_sr_batch_v2"
         base["legacy_gain"] = cfg.moss.get("recovery", {})
     return _fingerprint(base)
 
@@ -186,12 +186,26 @@ def run_main_pipeline(
         if enh_on:
             _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume)
         if options.get("pre_sr"):
-            run_stage("super_resolution", super_resolution.run_super_resolution)
+            fp = _stage_fp("super_resolution", cfg, profile, options)
+            outputs = ["work/audio_superres_48k.wav"]
+            if allow_resume and manifest_done(ws, "super_resolution", fp, outputs):
+                progress.start_stage("super_resolution")
+                state["audio_superres"] = outputs[0]
+                state["sr_applied"] = True
+                progress.finish_stage("super_resolution")
+            else:
+                run_stage("super_resolution", super_resolution.run_super_resolution)
+                if state.get("sr_applied"):
+                    mark_manifest(ws, "super_resolution", fp, outputs)
         if options.get("pre_loudness"):
             progress.start_stage("pre_loudness")
             source = state.get("audio_superres") or state.get("audio_enhanced") or state["audio_original_16k"]
-            loudness.normalize_segment_wav(cfg, ws.resolve_existing(source), ws.work_dir / "audio_normalized.wav",
-                                           kind="speech", enabled=True)
+            src = ws.resolve_existing(source)
+            fp = _fingerprint([_stage_fp("pre_loudness", cfg, profile, options), src.stat().st_mtime_ns])
+            outputs = ["work/audio_normalized.wav"]
+            if not (allow_resume and manifest_done(ws, "pre_loudness", fp, outputs)):
+                loudness.normalize_segment_wav(cfg, src, ws.resolve(outputs[0]), kind="speech", enabled=True)
+                mark_manifest(ws, "pre_loudness", fp, outputs)
             progress.finish_stage("pre_loudness")
         if "pre_enhance" in options:
             state["prepared_source"] = prepared_source(options)
@@ -200,6 +214,7 @@ def run_main_pipeline(
         fp_asr = _stage_fp("asr", cfg, profile, options)
         if allow_resume and manifest_done(ws, "asr", fp_asr, ["work/asr_raw.json"]):
             progress.start_stage("asr")
+            state["resume_moss"] = engine == "moss"
             state["asr_raw"] = read_json(ws.work_dir / "asr_raw.json", {}) or {}
             progress.update(1.0, "复用已完成的 ASR 结果")
             progress.finish_stage("asr")
@@ -257,15 +272,12 @@ def run_main_pipeline(
         # split
         fp_split = _stage_fp("split", cfg, profile, options)
         split_outputs = [splitter.audio_rel_path(s.get("speaker_id"), s["segment_id"]) for s in segments]
-        if allow_resume and not state.get("moss_recovery") and manifest_done(ws, "split", fp_split, split_outputs):
-            prev = read_json(ws.result_path, {}) or {}
-            prev_segs = prev.get("segments") or []
-            if _segments_match(prev_segs, segments):
-                progress.start_stage("split")
-                progress.update(1.0, "复用已完成的片段切分结果")
-                progress.finish_stage("split")
-                progress.complete()
-                return prev
+        if is_moss and not cfg.fake_models:
+            from backend.services.vllm_server import get_vllm_manager
+            get_vllm_manager(cfg).stop_owned()
+        # Check each output against its source and checkpoint even when all paths exist.
+        state["split_fingerprint"] = fp_split
+        state["resume_split"] = allow_resume
         run_stage("split", splitter.run_split)
         mark_manifest(ws, "split", fp_split, split_outputs)
         # finalize
@@ -351,16 +363,6 @@ def _run_enhance_stage(
         return
     run_stage("enhance", enhance_stage.run_enhance)
     mark_manifest(ws, "enhance", fp, ["work/audio_enhanced.wav"])
-
-
-def _segments_match(prev: list[dict[str, Any]], current: list[dict[str, Any]]) -> bool:
-    if len(prev) != len(current):
-        return False
-    for a, b in zip(prev, current):
-        for key in ("segment_id", "start_ms", "end_ms", "speaker_id", "text", "kind"):
-            if a.get(key) != b.get(key):
-                return False
-    return True
 
 
 def _speaker_sort_key(speaker_id: str) -> tuple[int, int | str]:

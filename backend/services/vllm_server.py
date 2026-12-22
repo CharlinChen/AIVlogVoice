@@ -2,7 +2,7 @@
 
 Rules:
 - started on demand when a MOSS task (main pipeline or reprocess) needs it;
-- stays resident after the task finishes;
+- releases its GPU memory before the main pipeline starts post-processing;
 - stopped manually via ``POST /api/moss/stop`` (async) or automatically before a
   FunASR job starts (must free the ~6 GB of GPU memory on an 8 GB card);
 - a small state file under ``<data_dir>/vllm_server.json`` lets a restart
@@ -457,6 +457,16 @@ class VllmServerManager:
                 self._clear_state_file()
                 if self._stop_thread is threading.current_thread():
                     self._stop_thread = None
+
+    def stop_owned(self) -> None:
+        """Free VRAM after ASR. Leave a separately managed endpoint alone."""
+        with self._lock:
+            if self._busy.get("main", 0) > 1 or any(n for k, n in self._busy.items() if k != "main"):
+                return
+            owned = ((self._proc is not None and self._proc.poll() is None)
+                     or (self._last_pid is not None and self._health_ok(timeout=1.0)))
+        if owned:
+            self.stop()
 
     def stop_if_running(self) -> None:
         """Stop the server if anything is running/starting (before FunASR jobs)."""

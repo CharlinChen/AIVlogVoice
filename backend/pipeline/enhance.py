@@ -69,6 +69,14 @@ def enhance_file(
     return {"sample_rate": out_sr}
 
 
+def boost_samples(samples, cfg):
+    options = cfg.split.get("speaker_gain") or cfg.moss.get("recovery", {})
+    ceiling = 10 ** (min(0, options.get("peak_dbfs", -1)) / 20)
+    limit = 10 ** (max(0, options.get("max_gain_db", 24)) / 20)
+    peak = float(np.max(np.abs(samples)))
+    return samples * (max(1, min(limit, ceiling / peak)) if peak else 1)
+
+
 def enhance_speaker_interval(
     ws: Workspace, cfg: Config, models: ModelCache, profile: dict[str, Any],
     start_ms: int, end_ms: int, folder: Path, *, source: Path | None = None,
@@ -79,7 +87,6 @@ def enhance_speaker_interval(
     original = source or ws.work_dir / f"audio_original_{sr // 1000}k.wav"
     if not original.is_file():
         original = ws.resolve_existing("work/audio_original_16k.wav")
-    options = cfg.split.get("speaker_gain") or cfg.moss.get("recovery", {})
     boosted, clean = folder / "boost.wav", folder / "clean.wav"
     origin = start_ms * sr // 1000
     if sf.info(original).samplerate != sr:
@@ -87,8 +94,6 @@ def enhance_speaker_interval(
         ffmpeg_utils.cut_wav(cfg, original, converted, start_ms=start_ms, end_ms=end_ms,
                              sample_rate=sr, channels=1)
         original, origin = converted, 0
-    ceiling = 10 ** (min(0, options.get("peak_dbfs", -1)) / 20)
-    limit = 10 ** (max(0, options.get("max_gain_db", 24)) / 20)
     duration = end_ms - start_ms
     windows = offsets.iter_chunks(duration, cfg.pipeline.get("chunk_ms", 30000),
                                   cfg.pipeline.get("overlap_ms", 1000))
@@ -99,9 +104,7 @@ def enhance_speaker_interval(
             src.seek(origin + win.start_ms * sr // 1000)
             count = (win.end_ms - win.start_ms) * sr // 1000
             samples = src.read(count, dtype="float32")
-            peak = float(np.max(np.abs(samples)))
-            gain = max(1, min(limit, ceiling / peak)) if peak else 1
-            sf.write(boosted, samples * gain, sr)
+            sf.write(boosted, boost_samples(samples, cfg), sr)
             enhanced = folder / "enhanced.wav"
             enhance_file(cfg, models, boosted, enhanced, model_name=model)
             data, rate = sf.read(enhanced, dtype="float32")

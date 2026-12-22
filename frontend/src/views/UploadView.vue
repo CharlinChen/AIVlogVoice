@@ -265,7 +265,7 @@ onMounted(async () => {
             <button class="small" :disabled="mossStopping || mossStatus?.state === 'stopped' || mossStatus?.busy" @click="onStopMoss">
               停止 vLLM 服务
             </button>
-            <span class="muted">MOSS 任务开始时自动拉起并常驻；切回 VAD+ASR 开始新任务时自动停止</span>
+            <span class="muted">MOSS 识别时按需启动，补识别结束后自动停止本服务启动的 vLLM，释放显存供后处理使用</span>
           </div>
         </div>
       </div>

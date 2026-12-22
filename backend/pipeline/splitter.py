@@ -6,9 +6,9 @@ See docs/design/01 §9.
 from __future__ import annotations
 
 import logging
-import shutil
 import tempfile
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -16,11 +16,11 @@ from typing import Any
 import soundfile as sf
 
 from backend.config import Config
-from backend.pipeline import enhance, ffmpeg_utils, loudness
+from backend.pipeline import enhance, ffmpeg_utils, loudness, voice_batch
 from backend.pipeline.errors import PipelineError
 from backend.pipeline.options import remaining_steps
 from backend.services.progress import ProgressReporter
-from backend.services.workspace import Workspace
+from backend.services.workspace import Workspace, read_json, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +133,21 @@ def render_segment_audio(
         return stats
 
 
+def _cut(cfg, source, dst, start, end, rate, boost=False):
+    # All normal split sources are seekable mono WAVs. Avoid scanning a long file
+    # from the start for each short interval. Keep FFmpeg for rate conversion.
+    with sf.SoundFile(source) as audio:
+        if audio.channels == 1 and audio.samplerate == rate and end - start <= 30000:
+            audio.seek(start * rate // 1000)
+            samples = audio.read((end - start) * rate // 1000, dtype="float32")
+            sf.write(dst, enhance.boost_samples(samples, cfg) if boost else samples, rate)
+            return
+    ffmpeg_utils.cut_wav(cfg, source, dst, start_ms=start, end_ms=end, sample_rate=rate, channels=1)
+    if boost:
+        samples, _ = sf.read(dst, dtype="float32")
+        sf.write(dst, enhance.boost_samples(samples, cfg), rate)
+
+
 def process_segment_audio(
     cfg: Config,
     ws: Workspace,
@@ -159,8 +174,7 @@ def process_segment_audio(
         else:
             rate = sf.info(source_wav).samplerate if steps and not steps["sr"] else 16000
             raw_wav = tmp_dir / f"{segment_id}_raw.wav"
-            ffmpeg_utils.cut_wav(cfg, source_wav, raw_wav, start_ms=start_ms, end_ms=end_ms,
-                                 sample_rate=rate, channels=1)
+            _cut(cfg, source_wav, raw_wav, start_ms, end_ms, rate)
         dst = out_path or ws.resolve(audio_rel_path(speaker_id, segment_id))
         stats = render_segment_audio(
             cfg, ws, models, profile, raw_wav,
@@ -198,68 +212,175 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
         total = len(segments)
         ws.append_task_event("split", "max_segments", f"truncated segments to {max_segments}")
 
-    # remove stale output files from previous runs
-    output_dir = ws.output_dir
-    if output_dir.exists():
-        shutil.rmtree(output_dir, ignore_errors=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Enhancement and SR share cached models. Only all-background jobs are CPU-only.
-    has_speech = any(seg.get("speaker_id") for seg in segments)
-    concurrency = 1 if has_speech else max(1, min(8, int(cfg.split.get("concurrency", 4))))
+    concurrency = max(1, min(8, int(cfg.split.get("concurrency", 4))))
+    checkpoints = ws.work_dir / "split_checkpoints"
+    checkpoints.mkdir(parents=True, exist_ok=True)
+    ws.output_dir.mkdir(parents=True, exist_ok=True)
     done = 0
-    errors: list[str] = []
+    keys = {}
+    cpu, gpu = [], []
+    expected = set()
 
-    # pre-create speaker folders
-    for seg in segments:
-        if seg.get("speaker_id"):
-            (output_dir / "speakers" / seg["speaker_id"]).mkdir(parents=True, exist_ok=True)
-    (output_dir / "non_speech").mkdir(parents=True, exist_ok=True)
-
-    def worker(seg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    def inputs(seg):
         source, start, end = seg.get("_recovered_audio", (source_wav, seg["start_ms"], seg["end_ms"]))
-        stats = process_segment_audio(
-            cfg,
-            ws,
-            models,
-            profile,
-            source,
-            segment_id=seg["segment_id"],
-            start_ms=start,
-            end_ms=end,
-            kind=seg["kind"],
-            speaker_id=seg.get("speaker_id"),
-            already_enhanced="_recovered_audio" in seg,
-            steps=remaining_steps(state.get("options", {}), recovered="_recovered_audio" in seg),
+        steps = remaining_steps(state.get("options", {}), recovered="_recovered_audio" in seg)
+        return source, start, end, steps
+
+    def dest(seg):
+        return ws.resolve(audio_rel_path(seg.get("speaker_id"), seg["segment_id"]))
+
+    def stamp(path):
+        info = path.stat()
+        return [info.st_size, info.st_mtime_ns]
+
+    def finish(seg, stats):
+        nonlocal done
+        _apply_stats(seg, stats)
+        sid = seg["segment_id"]
+        write_json_atomic(checkpoints / f"{sid}.json", {
+            "key": keys[sid], "file": stamp(dest(seg)), "stats": stats, "rev": seg["file_rev"],
+        })
+        done += 1
+        progress.update(done / total, f"片段后处理与编码 {done}/{total}")
+
+    for seg in segments:
+        source, start, end, steps = inputs(seg)
+        sid = seg["segment_id"]
+        path = dest(seg)
+        expected.add(path)
+        key = [state.get("split_fingerprint"), ws.rel(source), stamp(source), start, end,
+               seg["start_ms"], seg["end_ms"], seg["kind"], seg.get("speaker_id"), steps]
+        keys[sid] = key
+        record = read_json(checkpoints / f"{sid}.json") if state.get("resume_split") else None
+        if (isinstance(record, dict) and record.get("key") == key and path.is_file()
+                and record.get("file") == stamp(path) and path.stat().st_size
+                and isinstance(record.get("stats"), dict) and isinstance(record.get("rev"), int)):
+            _apply_stats(seg, record["stats"])
+            seg["file_rev"] = record["rev"]
+            done += 1
+            continue
+        uses_gpu = seg.get("speaker_id") and (steps is None or steps["enhance"] or steps["sr"])
+        (gpu if uses_gpu else cpu).append(seg)
+
+    if done:
+        progress.update(done / total, f"复用已编码片段 {done}/{total}")
+
+    def worker(seg):
+        source, start, end, steps = inputs(seg)
+        return process_segment_audio(
+            cfg, ws, models, profile, source, segment_id=seg["segment_id"],
+            start_ms=start, end_ms=end, kind=seg["kind"], speaker_id=seg.get("speaker_id"),
+            already_enhanced="_recovered_audio" in seg, steps=steps,
         )
-        return seg, stats
+
+    def prepare(seg):
+        source, start, end, steps = inputs(seg)
+        raw = tmp / (seg["segment_id"] + ".wav")
+        _cut(cfg, source, raw, start, end, 16000, boost=steps["enhance"])
+        return raw
+
+    def encode(seg, wav):
+        steps = dict(inputs(seg)[3], sr=False, enhance=False)
+        stats = render_segment_audio(cfg, ws, models, profile, wav, kind=seg["kind"],
+                                     segment_id=seg["segment_id"], dst_mp3=dest(seg),
+                                     speaker_id=seg["speaker_id"], steps=steps)
+        wav.unlink(missing_ok=True)
+        return stats
+
+    def length(seg):
+        return seg["end_ms"] - seg["start_ms"]
+
+    def batch_key(seg):
+        steps = inputs(seg)[3]
+        ms = length(seg)
+        if (cfg.fake_models or not steps or models is None or ms < 100
+                or ms > min(30000, cfg.pipeline.get("chunk_ms", 30000))
+                or (steps["enhance"] and profile["enhance"]["model"] != "FRCRN_SE_16K")
+                or (steps["sr"] and (profile["sr"]["model"] != "MossFormer2_SR_48K"
+                                     or not profile["sr"].get("enabled", True)))):
+            return None
+        bucket = voice_batch.input_bucket(ms, sr=not steps["enhance"])
+        return steps["enhance"], steps["sr"], bucket
+
+    def effects(group, paths, sr):
+        outputs = [p.with_suffix(".sr.wav" if sr else ".clean.wav") for p in paths]
+        pairs = list(zip(paths, outputs))
+        by_path = dict(zip(paths, group))
+
+        def single(src, dst):
+            if sr:
+                _sr_or_resample_48k(cfg, models, profile, src, dst,
+                                    segment_id=by_path[src]["segment_id"], ws=ws)
+            else:
+                enhance.enhance_file(cfg, models, src, dst, model_name="FRCRN_SE_16K")
+
+        for start, stop in voice_batch.groups([length(s) for s in group], sr=sr):
+            voice_batch.run(models, pairs[start:stop], sr=sr, single=single)
+        for path in paths:
+            path.unlink()
+        return outputs
+
+    # A single producer owns both GPU models. Keep CPU work bounded so queued
+    # background cuts cannot starve the next GPU batch or fill the temp volume.
+    pending = deque()
+
+    def submit(seg, fn, *args):
+        pending.append((seg, pool.submit(fn, seg, *args)))
+        if len(pending) >= 2 * concurrency:
+            collect()
+
+    def collect():
+        seg, future = pending.popleft()
+        finish(seg, future.result())
 
     try:
-        if concurrency == 1 or total < 4:
-            for seg in segments:
-                s, stats = worker(seg)
-                _apply_stats(s, stats)
-                done += 1
-                progress.update(done / total, f"片段后处理与编码 {done}/{total}")
-        else:
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = [pool.submit(worker, seg) for seg in segments]
-                for fut in futures:
-                    try:
-                        s, stats = fut.result()
-                        _apply_stats(s, stats)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(str(exc))
-                        logger.warning("segment split failed: %s", exc)
-                    done += 1
-                    progress.update(min(0.99, done / total), f"片段后处理与编码 {done}/{total}")
-    except Exception as exc:  # noqa: BLE001
+        with tempfile.TemporaryDirectory(prefix="split-", dir=ws.work_dir) as directory, \
+                ThreadPoolExecutor(max_workers=concurrency) as pool:
+            tmp = Path(directory)
+            background = iter(cpu)
+            for _ in range(concurrency):
+                seg = next(background, None)
+                if seg:
+                    submit(seg, worker)
+            if not cfg.fake_models:
+                gpu.sort(key=lambda s: (batch_key(s) or (), length(s)))
+            pos = 0
+            while pos < len(gpu):
+                first = gpu[pos]
+                key = batch_key(first)
+                stop = pos + 1
+                while key and stop < min(pos + 8, len(gpu)) and batch_key(gpu[stop]) == key:
+                    stop += 1
+                group = gpu[pos:stop]
+                pos = stop
+                if key is None:
+                    finish(first, worker(first))
+                else:
+                    paths = list(pool.map(prepare, group))
+                    if key[0]:
+                        paths = effects(group, paths, False)
+                    if key[1]:
+                        paths = effects(group, paths, True)
+                    for seg, wav in zip(group, paths):
+                        submit(seg, encode, wav)
+                for _ in group:
+                    seg = next(background, None)
+                    if seg:
+                        submit(seg, worker)
+            for seg in background:
+                submit(seg, worker)
+            while pending:
+                collect()
+    except Exception as exc:
         raise PipelineError("split", f"split failed: {exc}") from exc
-    if errors and len(errors) == total:
-        raise PipelineError("split", f"all segment splits failed: {errors[0]}")
-    if errors:
-        state["split_errors"] = errors
-        ws.append_task_event("split", "partial_failure", f"{len(errors)} segments failed")
+    finally:
+        if gpu and not cfg.fake_models:
+            from backend.pipeline.models import _release_gpu
+            _release_gpu()
+
+    for path in ws.output_dir.rglob("seg_*.mp3"):
+        if path not in expected:
+            path.unlink()
     progress.update(1.0, f"切分完成 ({total} 片段)")
     state["timings"]["split"] = time.time()
 

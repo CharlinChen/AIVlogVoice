@@ -21,7 +21,7 @@
 
 ## 技术栈
 
-Python 3.12、FastAPI、uvicorn、Pydantic v2、PyYAML、ffmpeg/ffprobe、ClearerVoice、FunASR、PyTorch（CUDA 13.2）、vLLM 0.35.0（Windows 社区 wheel；任务选项 `asr_engine=moss` 时按需拉起常驻，见「启动 vLLM」与 06 设计文档）；前端 Vue 3 + Vite + TypeScript。
+Python 3.12、FastAPI、uvicorn、Pydantic v2、PyYAML、ffmpeg/ffprobe、ClearerVoice、FunASR、PyTorch（CUDA 13.2）、vLLM 0.35.0（Windows 社区 wheel；任务选项 `asr_engine=moss` 时按需启动，补识别后释放显存，见「启动 vLLM」与 06 设计文档）；前端 Vue 3 + Vite + TypeScript。
 
 ## 目录结构
 
@@ -164,7 +164,7 @@ curl -s -X POST http://127.0.0.1:8898/v1/audio/transcriptions \
 - 实测（RTX 4060 Laptop 8GB，5 分钟 16k 单声道片段）：vLLM ~8~10s/块（生成吞吐 ~100 tok/s），同环境 Transformers 原生 ~62s/块（~16 tok/s），约 7 倍。
 - 显存占用：模型权重 1.7 GiB + KV cache 4.4 GiB 左右；`--gpu-memory-utilization` 可按显存调。
 - 关闭服务：停止 `vllm serve` 进程即可（Windows 上 `Ctrl+C` 后确认后台 python 子进程已退出）。
-- 主流程接入：上传页选「MOSS」方案后由后端按需自动拉起/复用/停止该服务（`GET /api/moss/status`、`POST /api/moss/stop`；开始执行 VAD+ASR 任务时自动停止释放显存），见 `docs/design/06-moss-asr.md` §3；本节命令用于手动验证。
+- 主流程接入：上传页选「MOSS」方案后由后端按需自动拉起/复用/停止该服务（`GET /api/moss/status`、`POST /api/moss/stop`；主任务补识别后或开始执行 VAD+ASR 任务时自动停止本工作区管理的服务），见 `docs/design/06-moss-asr.md` §3；本节命令用于手动验证。
 
 ## 配置
 
@@ -197,6 +197,12 @@ curl -s -X POST http://127.0.0.1:8898/v1/audio/transcriptions \
 | `MODELSCOPE_CACHE` / `HF_HOME` / `HF_HUB_CACHE` | 覆盖模型缓存目录（默认由 `storage.model_cache_dir` 推导） |
 
 ## 运行
+
+Windows 完成安装后，双击项目根目录的 `start.bat`。脚本使用项目的 `.venv`，检查 FFmpeg 和 ffprobe，前端缺失或源文件较新时自动构建。服务就绪后自动打开本地网页，默认地址为 `http://127.0.0.1:8000/`。保留启动窗口，按 Ctrl+C 停止服务。MOSS 仍由任务按需启动。
+
+若项目中已有 `data/processing-preview/workspaces` 且未设置 `AIVLOG_DATA_DIR` 或 `AIVLOG_CONFIG`，BAT 会使用该目录并打开 `http://127.0.0.1:8001/`。原来 8000 服务的任务仍保存在原目录。
+
+重复启动会打开已运行的服务。新启动服务时，BAT 会自动重试上次退出时仍在运行或排队、启动检查后标记为中断的任务。先前已标记中断或失败的任务需在页面手动重试。设置环境变量 `AIVLOG_NO_BROWSER=1` 可关闭自动打开网页功能。
 
 ```bash
 # 开发：后端
@@ -277,7 +283,7 @@ data/workspaces/<task_id>/
 
 - 说话人 ID 为当前任务内的匿名聚类编号（`speaker_N`），不跨任务识别身份；重叠说话、短句、音色相近时仍可能错分
 - `fsmn-vad` 在长录音上的语音区间较粗，间隙填充段（`low_confidence`）可能偏多；可用 `pipeline.bridge_gap_ms` 调整桥接阈值
-- 输出阶段逐片段超分需要逐段调用 `MossFormer2_SR_48K`（单 GPU 串行），片段多时耗时较长；`sr.enabled=false` 可退回纯 ffmpeg 切分编码
+- 后处理使用 CPU 线程池和 GPU 动态分批。FRCRN 降噪最多 8 段，MossFormer2 超分最多 4 段，超分只合并梅尔帧数一致的片段。批量失败时自动减半重试。逐段断点保存在任务的 `work/split_checkpoints` 中，重试时会检查已有 MP3 并恢复响度统计。旧版没有断点的输出无法直接复用。
 - 文本编辑不自动修正 `kind`（`speech`/`low_confidence` 的切换由 PATCH 规则处理）
 - 演示级安全：无登录/限流，路径校验与上传大小/磁盘阈值保护，默认仅本机监听
 
