@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 
 from backend.config import Config
-from backend.pipeline import offsets
+from backend.pipeline import ffmpeg_utils, offsets
 from backend.pipeline.models import ModelCache, ModelLoadError
 from backend.services.progress import ProgressReporter
 from backend.services.workspace import Workspace
@@ -69,6 +69,58 @@ def enhance_file(
     return {"sample_rate": out_sr}
 
 
+def enhance_speaker_interval(
+    ws: Workspace, cfg: Config, models: ModelCache, profile: dict[str, Any],
+    start_ms: int, end_ms: int, folder: Path, *, source: Path | None = None,
+) -> Path:
+    """Boost and enhance the selected mono samples once, returning a local 16 kHz WAV."""
+    model = str(profile["enhance"].get("model") or "FRCRN_SE_16K")
+    sr = enhance_sample_rate(model)
+    original = source or ws.work_dir / f"audio_original_{sr // 1000}k.wav"
+    if not original.is_file():
+        original = ws.resolve_existing("work/audio_original_16k.wav")
+    options = cfg.split.get("speaker_gain") or cfg.moss.get("recovery", {})
+    boosted, clean = folder / "boost.wav", folder / "clean.wav"
+    origin = start_ms * sr // 1000
+    if sf.info(original).samplerate != sr:
+        converted = folder / "raw.wav"
+        ffmpeg_utils.cut_wav(cfg, original, converted, start_ms=start_ms, end_ms=end_ms,
+                             sample_rate=sr, channels=1)
+        original, origin = converted, 0
+    ceiling = 10 ** (min(0, options.get("peak_dbfs", -1)) / 20)
+    limit = 10 ** (max(0, options.get("max_gain_db", 24)) / 20)
+    duration = end_ms - start_ms
+    windows = offsets.iter_chunks(duration, cfg.pipeline.get("chunk_ms", 30000),
+                                  cfg.pipeline.get("overlap_ms", 1000))
+    # Keep only the overlap in memory, even for a whole recording without speech.
+    tail = np.empty(0, dtype=np.float32)
+    with sf.SoundFile(original) as src, sf.SoundFile(clean, "w", sr, 1, subtype="PCM_16") as dst:
+        for i, win in enumerate(windows):
+            src.seek(origin + win.start_ms * sr // 1000)
+            count = (win.end_ms - win.start_ms) * sr // 1000
+            samples = src.read(count, dtype="float32")
+            peak = float(np.max(np.abs(samples)))
+            gain = max(1, min(limit, ceiling / peak)) if peak else 1
+            sf.write(boosted, samples * gain, sr)
+            enhanced = folder / "enhanced.wav"
+            enhance_file(cfg, models, boosted, enhanced, model_name=model)
+            data, rate = sf.read(enhanced, dtype="float32")
+            if rate != sr or data.ndim != 1 or not data.size or not np.isfinite(data).all():
+                raise ValueError("invalid enhanced audio")
+            data, _ = offsets.align_audio_length(data, count, stage="speaker enhancement")
+            if tail.size:
+                fade = np.linspace(0, 1, tail.size, endpoint=False)
+                data[:tail.size] = tail * (1 - fade) + data[:tail.size] * fade
+            n = count if i + 1 == len(windows) else (windows[i + 1].start_ms - win.start_ms) * sr // 1000
+            dst.write(data[:n])
+            tail = data[n:]
+    if sr == 16000:
+        return clean
+    wav = folder / "clean_16k.wav"
+    ffmpeg_utils.to_wav_mono(cfg, clean, wav, sample_rate=16000)
+    return wav
+
+
 def run_enhance(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dict[str, Any]) -> None:
     """Create work/audio_enhanced.wav (model output sample rate) from 16k/48k source."""
     profile = state["profile"]
@@ -100,7 +152,6 @@ def run_enhance(ws: Workspace, progress: ProgressReporter, cfg: Config, state: d
     total = len(windows)
     tmp_dir = ws.work_dir / "_chunks" / "enhance"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    from backend.pipeline import ffmpeg_utils
 
     chunk_arrays: list[np.ndarray] = []
     for i, win in enumerate(windows):

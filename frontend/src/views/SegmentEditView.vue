@@ -301,7 +301,7 @@ onBeforeUnmount(() => {
       <section class="card reprocess-card">
         <h2>从原始录音重新处理此片段</h2>
         <p class="muted small">
-          将从降噪前的原始录音中切取该片段（可微调起止时间），重新执行增强 / 超分与 ASR；不重新运行说话人聚类，
+          按任务的处理选项重新识别和生成该片段（可微调起止时间），不重新运行说话人聚类，
           说话人沿用当前设置，可保存后手动纠正。若失败，原片段保持不变。
         </p>
         <div class="bounds-row">

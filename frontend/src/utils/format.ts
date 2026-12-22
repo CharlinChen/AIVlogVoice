@@ -40,6 +40,7 @@ export const STATUS_LABEL: Record<string, string> = {
 export const STAGE_LABEL: Record<string, string> = {
   preprocess: '预处理',
   enhance: '降噪增强',
+  pre_loudness: '整轨响度归一',
   super_resolution: '频谱超分',
   asr: 'ASR 识别',
   'normalize+contiguity': '时间轴连续化',

@@ -38,7 +38,9 @@ interface Result {
   source_sample_rate: number | null;
   source_channels: number | null;
   pipeline_config: {           // 处理时的关键配置快照
-    enhance: {enabled: boolean; model: string | null};
+    enhance: {enabled: boolean; model: string | null}; // 识别预处理
+    processing?: Record<string, boolean>; // 06 §1 的六个布尔选项
+    speaker_output?: {enabled: boolean; model: string | null}; // 说话人输出增强，旧任务可缺省
     sr: {enabled: boolean; model: string | null; output_sr: number | null};
     asr: {model: string; device: string; input_source: string; spk_mode: string};
     loudness: {enabled: boolean; target_lufs: number; max_gain_db: number; peak_limit_db: number};
@@ -75,6 +77,8 @@ interface Result {
   "duration_ms": 7300000,
   "options": {
     "enhance": true,
+    "pre_enhance": true, "pre_sr": false, "pre_loudness": false,
+    "post_enhance": true, "post_sr": true, "post_loudness": true,
     "asr_engine": "funasr"
   },
   "created_at": 1766200000.0,
@@ -83,7 +87,7 @@ interface Result {
 }
 ```
 
-- `options`：任务级选项（上传时写入，创建后不可修改）。`enhance` 布尔（预处理/降噪是否执行），`asr_engine` 为 `"funasr"` 或 `"moss"`（ASR 方案二选一，见 `06-moss-asr.md` §1）。缺省值：`enhance` 跟随 profile 的 `enhance.enabled`，`asr_engine="funasr"`。旧任务无 `options` 字段时按缺省值处理。
+- `options`：任务级选项（上传时写入，创建后不可修改）。六个处理选项及继承关系见 06 §1，`enhance` 兼容预处理降噪开关，`asr_engine` 为 `"funasr"` 或 `"moss"`（ASR 方案二选一，见 `06-moss-asr.md` §1）。缺省值：`enhance` 跟随 profile 的 `enhance.enabled`，`asr_engine="funasr"`。旧任务无 `options` 字段时按缺省值处理。
 
 状态枚举：`queued` / `running` / `done` / `failed` / `interrupted`。
 

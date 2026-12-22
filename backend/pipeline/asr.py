@@ -291,7 +291,7 @@ def select_asr_input(ws: Workspace, cfg: Config, profile: dict[str, Any], state:
         src_rel = state["audio_original_16k"]
     else:
         src_rel = state.get("audio_enhanced") or state["audio_original_16k"]
-    src_path = ws.resolve_existing(src_rel)
+    src_path = ws.resolve_existing(state.get("prepared_source") or src_rel)
     import soundfile as sf
 
     info = sf.info(str(src_path))

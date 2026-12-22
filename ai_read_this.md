@@ -42,15 +42,18 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 
 ## 4. 当前状态
 
+- 上传页默认预处理只勾降噪增强，后处理全选。按 06 §1 逐项继承，主流程、手动重处理均使用任务保存的处理选项，MOSS 未识别片段固定补跑。
+
+- MOSS 主流程在首轮连续化后对至少 500 ms 的无说话人片段从原音放大、降噪、补识别一次，沿用参考池，成功的语音从增强音频切取。配置见 `moss.recovery`，流程见 06 §2.7。
+
 **第一版已实现（后端 + 前端 + 测试 + 真实模型 GPU 端到端验证通过）。**
 
 - 依赖已装入 `.venv`（**单一合并环境**，传统管线与 vLLM 共用）：`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers==5.25.1`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi==0.168.3`、`vllm==0.35.0`（Windows 社区 wheel，`SystemPanic/vllm-windows`）等（见 `pyproject.toml`）。复刻命令与环境坑（Windows UTF-8、`VLLM_CUDART_SO_PATH`、8GB 显存 `--limit-mm-per-prompt`、`opencv-python-headless`/`fastapi` overrides 等）见 `README.md`「安装」一节，**复刻环境前必读**。
 - 决议记录（2026-12-21，MOSS-Transcribe-Diarize 已接入）：任务级选项 `enhance`（预处理/降噪开关，可在上传页勾选）与 `asr_engine`（`funasr` VAD+ASR / `moss` MOSS-ASR 二选一）见 `06-moss-asr.md`；MOSS 方案 5 分钟分块 + 10s 重叠 + 跨块参考音频（每说话人一句 3s 间隔静音、5s 倍数凑整、短提示词）沿用 S01/S02 编号，且以 MOSS 切分为准（不套桥接/拆句/边界吸附）；vLLM 服务由后端按需拉起常驻、页面按钮/POST 停止、切回 FunASR 任务前自动停止。实测：降噪（FRCRN_SE_16K）对 MOSS 是拖累（用户决定勾选则照用）；10 分钟音频 MOSS 端到端通过、跨块说话人编号一致；5 分钟片段 vLLM ~8~10s vs Transformers ~62s。
   - 关键坑：MOSS 参考前缀块**只用默认转写提示词、不追加任何指令**（实测模型照常输出时间戳并把参考段按序标成 S01/S02，后处理按记录的 `ref_total_ms` 丢弃；长指令"沿用编号/不要转写/跳过"反而会丢时间戳格式 → diarized 解析 400）。
-  - 测试：`tests/` 共 67 项（含 `tests/test_moss.py`）。
 - 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（本地克隆，已加入 `.gitignore`）。
 - 模型缓存：`data/models/clearvoice/checkpoints/{FRCRN_SE_16K,MossFormer2_SR_48K}`、`data/models/modelscope/models/`（paraformer-zh/fsmn-vad/ct-punc/cam++）、`data/models/moss-transcribe-diarize/`（MOSS-Transcribe-Diarize 1.8GB，vLLM 用）；`huggingface.co` 直连不可达时用 `HF_ENDPOINT=https://hf-mirror.com`。
-- 测试：`tests/` 共 67 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过（含 `tests/test_moss.py`：任务选项、分块/参考音频/说话人映射、MOSS 假模型全流程）。
+- 测试：`tests/` 共 70 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过（含 `tests/test_moss.py`：任务选项、分块/参考音频/说话人映射、MOSS 假模型全流程与未识别片段补跑）。
 - 真实模型端到端已实测：上传 → 预处理 → FRCRN_SE_16K 增强（16k）→ FunASR（paraformer-zh+fsmn-vad+ct-punc+cam++ 聚类，16k）→ 连续化/拆句/边界吸附 → 逐片段 MossFormer2_SR_48K 升采样（16k→48k）+ 响度归一 + MP3 编码分说话人目录 → `result.json`；片段重处理与导出 JSON 也已在 GPU 服务上跑通。
 - 前端 `frontend/`（Vue 3 + Vite + TypeScript）已实现三条路由（上传/任务列表、工作区片段列表、片段编辑页），`npm run build` 通过并被 FastAPI 静态托管；已用浏览器实测上传、列表、播放、筛选、编辑保存、重处理、导出下载。
 - 环境：Python 3.12.13、ffmpeg/ffprobe 8.1.1、Node v24.16、RTX 4060 Laptop 8GB（CUDA 可用）。

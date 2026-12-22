@@ -230,3 +230,84 @@ def test_upload_rejects_invalid_options(client, sample_wav: Path):
             data={"asr_engine": "unknown"},
         )
     assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_option"
+
+
+def test_moss_gap_recovery(client, sample_wav, monkeypatch):
+    from backend.pipeline import splitter
+    from tests.conftest import wait_for_task
+
+    from backend.pipeline import enhance, super_resolution
+    from tests.conftest import wait_for_operation
+
+    chain = []
+    denoise = enhance.enhance_file
+    upsample = super_resolution.superresolve_file
+
+    def record_denoise(cfg, models, src, dst, **kwargs):
+        chain.append(("enhance", sf.info(src).frames))
+        return denoise(cfg, models, src, dst, **kwargs)
+
+    def record_sr(cfg, models, src, dst, **kwargs):
+        chain.append(("sr", sf.info(src).frames))
+        return upsample(cfg, models, src, dst, **kwargs)
+
+    monkeypatch.setattr(enhance, "enhance_file", record_denoise)
+    monkeypatch.setattr(super_resolution, "superresolve_file", record_sr)
+    calls, cuts = [], []
+    process = splitter.process_segment_audio
+
+    def capture(*args, **kwargs):
+        cuts.append((args[4].name, kwargs["start_ms"], kwargs["end_ms"]))
+        return process(*args, **kwargs)
+
+    def transcribe(cfg, url, chunk, wav, *, prompt):
+        calls.append((chunk["end_ms"], chunk["ref_count"]))
+        if len(calls) == 1:
+            return {"segments": [
+                {"start": .499, "end": 1, "speaker": "S01", "text": "first"},
+                {"start": 1.5, "end": 6, "speaker": "S01", "text": "second"},
+            ]}
+        if len(calls) == 4:
+            # Manual ASR still receives the unboosted clip when preprocessing is off.
+            assert .1 < np.abs(sf.read(wav)[0]).max() < .31
+            return {"segments": [{"start": 0, "end": .501, "speaker": "S01", "text": "manual"}]}
+        if len(calls) == 3:
+            raise RuntimeError("simulated recovery failure")
+        t = chunk["ref_total_ms"] / 1000
+        assert .8 < np.abs(sf.read(wav)[0][-8000:]).max() < 1
+        return {"segments": [
+            {"start": 0, "end": .4, "speaker": "S01", "text": "prefix"},
+            {"start": t, "end": t + .2, "speaker": "S01", "text": "known"},
+            {"start": t + .2, "end": t + .7, "speaker": "S02", "text": "new"},
+        ]}
+
+    monkeypatch.setattr(moss_asr, "transcribe_chunk", transcribe)
+    monkeypatch.setattr(splitter, "process_segment_audio", capture)
+    with sample_wav.open("rb") as audio:
+        r = client.post("/api/tasks", files={"file": ("gap.wav", audio, "audio/wav")},
+                        data={"enhance": "false", "asr_engine": "moss"})
+    tid = r.json()["task_id"]
+    assert wait_for_task(client, tid)["status"] == "done"
+    segs = client.get(f"/api/tasks/{tid}/result").json()["segments"]
+    assert calls == [(8000, 0), (500, 1), (2000, 2)]
+    assert [(s["start_ms"], s["end_ms"], s["speaker_id"], s["text"]) for s in segs] == [
+        (0, 499, None, ""), (499, 1000, "speaker_0", "first"),
+        (1000, 1200, "speaker_0", "known"), (1200, 1500, "speaker_1", "new"),
+        (1500, 6000, "speaker_0", "second"), (6000, 8000, None, "")]
+    assert ("clean.wav", 0, 200) in cuts and ("clean.wav", 200, 500) in cuts
+    assert ("audio_original_16k.wav", 6000, 8000) in cuts
+
+    # Two recovery attempts, then only first-pass speech needs fresh enhancement.
+    assert chain == [
+        ("enhance", 500 * 16), ("enhance", 2000 * 16),
+        ("enhance", 501 * 16), ("sr", 501 * 16),
+        ("sr", 200 * 16), ("sr", 300 * 16),
+        ("enhance", 4500 * 16), ("sr", 4500 * 16),
+    ]
+    chain.clear()
+    sid = segs[1]["segment_id"]
+    r = client.post(f"/api/tasks/{tid}/segments/{sid}/reprocess", json={})
+    op = wait_for_operation(client, r.json()["op_id"])
+    assert op["status"] == "done", op
+    assert op["result"]["text"] == "manual"
+    assert chain == [("enhance", 501 * 16), ("sr", 501 * 16)]

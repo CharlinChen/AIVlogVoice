@@ -1,4 +1,4 @@
-"""Task-level options: preprocessing toggle and ASR engine selection (docs/design/06 §1)."""
+"""Task audio processing and ASR engine options (docs/design/06 §1)."""
 from __future__ import annotations
 
 from typing import Any
@@ -29,6 +29,7 @@ def parse_upload_options(
     *,
     enhance_raw: Any = None,
     asr_engine_raw: Any = None,
+    processing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate upload form options; defaults follow the profile / funasr."""
     default_enhance = bool(profile["enhance"].get("enabled"))
@@ -41,7 +42,17 @@ def parse_upload_options(
         engine = str(asr_engine_raw).strip().lower()
     if engine not in ASR_ENGINES:
         raise InvalidOption(f"invalid asr_engine: {asr_engine_raw!r} (expected funasr or moss)")
-    return {"enhance": enhance, "asr_engine": engine}
+    options: dict[str, Any] = {"enhance": enhance, "asr_engine": engine}
+    if processing is not None:
+        for name in ("enhance", "sr", "loudness"):
+            pre, post = f"pre_{name}", f"post_{name}"
+            before = processing.get(pre)
+            after = processing.get(post)
+            options[pre] = (enhance if name == "enhance" else False) if before is None else parse_bool_option(before, pre)
+            requested = True if after is None else parse_bool_option(after, post)
+            options[post] = options[pre] or requested
+        options["enhance"] = options["pre_enhance"]
+    return options
 
 
 def resolve_task_options(task: dict[str, Any] | None, profile: dict[str, Any]) -> dict[str, Any]:
@@ -54,9 +65,33 @@ def resolve_task_options(task: dict[str, Any] | None, profile: dict[str, Any]) -
     engine = raw.get("asr_engine")
     if engine not in ASR_ENGINES:
         engine = "funasr"
+    if "pre_enhance" in raw:
+        return parse_upload_options(profile, enhance_raw=enh, asr_engine_raw=engine, processing=raw)
     return {"enhance": bool(enh), "asr_engine": engine}
 
 
 def effective_enhance(profile: dict[str, Any], options: dict[str, Any]) -> bool:
-    """Preprocessing runs only when both the task option and the profile enable it."""
+    """Use explicit task choices, respecting the profile gate for legacy tasks."""
+    if "pre_enhance" in options:
+        return options["pre_enhance"]
     return bool(options.get("enhance")) and bool(profile["enhance"].get("enabled"))
+
+
+def prepared_source(options: dict[str, Any]) -> str:
+    """Full-band track used for recognition and cutting, including on manual edits."""
+    if options.get("pre_loudness"):
+        return "work/audio_normalized.wav"
+    if options.get("pre_sr"):
+        return "work/audio_superres_48k.wav"
+    if options.get("pre_enhance"):
+        return "work/audio_enhanced.wav"
+    return "work/audio_original_16k.wav"
+
+
+def remaining_steps(options: dict[str, Any], *, recovered: bool = False) -> dict[str, bool] | None:
+    if "pre_enhance" not in options:
+        return None  # legacy task
+    # Recovery starts from original audio, so only enhancement has already run.
+    return {name: options[f"post_{name}"] and not (
+        name == "enhance" if recovered else options[f"pre_{name}"]
+    ) for name in ("enhance", "sr", "loudness")}

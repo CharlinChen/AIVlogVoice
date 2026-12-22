@@ -16,12 +16,14 @@ from backend.pipeline import (
     asr as asr_stage,
     contiguity,
     enhance as enhance_stage,
+    loudness,
+    super_resolution,
     moss_asr,
     preprocess,
     splitter,
 )
 from backend.pipeline.errors import PipelineError
-from backend.pipeline.options import effective_enhance, resolve_task_options
+from backend.pipeline.options import effective_enhance, prepared_source, resolve_task_options
 from backend.models.schemas import SCHEMA_VERSION
 from backend.pipeline.models import ModelCache
 from backend.services.progress import ProgressReporter
@@ -45,6 +47,10 @@ def active_stages(
         enh_on = effective_enhance(profile, options)
     if enh_on:
         stages.append("enhance")
+    if options and options.get("pre_sr"):
+        stages.append("super_resolution")
+    if options and options.get("pre_loudness"):
+        stages.append("pre_loudness")
     stages += ["asr", "normalize+contiguity", "split", "finalize"]
     return stages
 
@@ -69,6 +75,8 @@ def _profile_snapshot(
             "enabled": bool((state or {}).get("effective_enhance", enh.get("enabled"))),
             "model": enh.get("model"),
         },
+        "processing": {k: v for k, v in options.items() if k.startswith(("pre_", "post_"))},
+        "speaker_output": {"enabled": options.get("post_enhance", True), "model": enh.get("model") or "FRCRN_SE_16K"},
         "sr": {
             "enabled": bool(sr.get("enabled")),
             "model": sr.get("model"),
@@ -78,11 +86,13 @@ def _profile_snapshot(
             "engine": engine,
             "model": str(asr.get("model")) if engine == "funasr" else "moss-transcribe-diarize",
             "device": str(asr.get("device")),
-            "input_source": str(asr.get("input_source") or "enhanced"),
+            "input_source": ("prepared" if options.get("pre_sr") or options.get("pre_loudness") else
+                             str(asr.get("input_source") or "enhanced")
+                             if (state or {}).get("effective_enhance", enh.get("enabled")) else "original"),
             "spk_mode": str(asr.get("spk_mode") or "punc_segment"),
         },
         "loudness": {
-            "enabled": bool(loud.get("enabled", True)),
+            "enabled": options.get("post_loudness", bool(loud.get("enabled", True))),
             "target_lufs": float(loud.get("target_lufs", -16)),
             "max_gain_db": float(loud.get("max_gain_db", 18)),
             "peak_limit_db": float(loud.get("peak_limit_db", -1.0)),
@@ -111,6 +121,9 @@ def _stage_fp(
     }
     if stage == "asr" and options is not None:
         base["moss"] = cfg.moss
+    if stage == "split":
+        base["speaker_output"] = "gain_enhance_sr_v1"
+        base["legacy_gain"] = cfg.moss.get("recovery", {})
     return _fingerprint(base)
 
 
@@ -147,6 +160,10 @@ def run_main_pipeline(
     profile = cfg.profile()
     task = ws.read_task() or {}
     options = resolve_task_options(task, profile)
+    if "pre_enhance" in options:
+        profile["enhance"]["enabled"] = options["pre_enhance"]
+        profile["sr"]["enabled"] = options["post_sr"]
+        profile["asr"]["input_source"] = "enhanced" if options["pre_enhance"] else "original"
     enh_on = effective_enhance(profile, options)
     stages = active_stages(cfg, profile, options)
     progress = progress or ProgressReporter(ws, active_stages=stages)
@@ -166,7 +183,18 @@ def run_main_pipeline(
 
     try:
         _run_preprocess_stage(ws, cfg, profile, state, progress, run_stage, allow_resume, options)
-        _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume, enh_on)
+        if enh_on:
+            _run_enhance_stage(ws, cfg, profile, state, progress, run_stage, allow_resume)
+        if options.get("pre_sr"):
+            run_stage("super_resolution", super_resolution.run_super_resolution)
+        if options.get("pre_loudness"):
+            progress.start_stage("pre_loudness")
+            source = state.get("audio_superres") or state.get("audio_enhanced") or state["audio_original_16k"]
+            loudness.normalize_segment_wav(cfg, ws.resolve_existing(source), ws.work_dir / "audio_normalized.wav",
+                                           kind="speech", enabled=True)
+            progress.finish_stage("pre_loudness")
+        if "pre_enhance" in options:
+            state["prepared_source"] = prepared_source(options)
 
         engine = options["asr_engine"]
         fp_asr = _stage_fp("asr", cfg, profile, options)
@@ -196,6 +224,8 @@ def run_main_pipeline(
             low_confidence_threshold=float(profile["asr"].get("low_confidence_threshold", 0.5)),
             max_segments=int(cfg.pipeline.get("max_segments", 5000)),
         )
+        if is_moss:
+            segments = moss_asr.recover_gaps(ws, progress, cfg, state, segments)
         contiguity.assign_segment_ids(segments)
         # acoustic boundary refinement: snap shared boundaries to nearby silence valleys
         if bool(cfg.pipeline.get("boundary_refine_enabled", True)) and not is_moss:
@@ -227,7 +257,7 @@ def run_main_pipeline(
         # split
         fp_split = _stage_fp("split", cfg, profile, options)
         split_outputs = [splitter.audio_rel_path(s.get("speaker_id"), s["segment_id"]) for s in segments]
-        if allow_resume and manifest_done(ws, "split", fp_split, split_outputs):
+        if allow_resume and not state.get("moss_recovery") and manifest_done(ws, "split", fp_split, split_outputs):
             prev = read_json(ws.result_path, {}) or {}
             prev_segs = prev.get("segments") or []
             if _segments_match(prev_segs, segments):
@@ -308,17 +338,10 @@ def _run_preprocess_stage(
 
 
 def _run_enhance_stage(
-    ws, cfg, profile, state, progress, run_stage, allow_resume, enh_on: bool = True
+    ws, cfg, profile, state, progress, run_stage, allow_resume
 ) -> None:
     enh = profile["enhance"]
     fp = _stage_fp("enhance", cfg, profile, state.get("options"))
-    if not enh.get("enabled") or not enh_on:
-        reason = "任务选项 enhance=false" if not enh_on else "enhance.enabled=false"
-        progress.start_stage("enhance")
-        progress.update(1.0, f"已跳过增强 ({reason})")
-        progress.finish_stage("enhance")
-        state["enhance_sample_rate"] = 16000
-        return
     if allow_resume and manifest_done(ws, "enhance", fp, ["work/audio_enhanced.wav"]):
         progress.start_stage("enhance")
         state["audio_enhanced"] = "work/audio_enhanced.wav"

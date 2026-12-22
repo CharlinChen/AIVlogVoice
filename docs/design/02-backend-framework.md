@@ -85,8 +85,11 @@ encode:
   sample_rate: 48000
 
 split:
-  source: superres                # superres | enhanced；切分源选择起点（不可用时依次回退）
-  concurrency: 4                  # 片段切分/编码 ffmpeg 并发进程数
+  speaker_gain:
+    max_gain_db: 24
+    peak_dbfs: -1
+  source: enhanced                # 无说话人片段音源，enhanced 或 original
+  concurrency: 4                  # 全程无说话人时的 ffmpeg 并发进程数
 
 reprocess:
   max_segment_ms: 60000
@@ -94,6 +97,8 @@ reprocess:
   context_pad_ms: 0
 
 moss:                          # ASR 方案二选一中的 MOSS-ASR（06 文档）；asr_engine=moss 时生效
+  recovery:
+    min_ms: 500
   chunk_ms: 300000             # 5 分钟分块
   overlap_ms: 10000            # 相邻块重叠 10 s
   reference:
@@ -137,7 +142,9 @@ data/workspaces/<task_id>/
   work/
     audio_original_16k.wav
     audio_original_48k.wav        # 可选（增强模型为 48K 型号时）
-    audio_enhanced.wav            # 增强后 16k（默认模型）；ASR 与切分源
+    audio_enhanced.wav            # 整轨增强
+    audio_superres_48k.wav        # 整轨超分
+    audio_normalized.wav          # 整轨响度归一
     raw_segments/<seg>_orig.wav   # 重处理切出的原始片段
     manifest.json                 # 各阶段产物状态 + 参数指纹
   output/
@@ -153,7 +160,8 @@ data/workspaces/<task_id>/
 
 ### 3.2 上传处理
 
-- `POST /api/tasks`（multipart，字段 `file`；可选字段 `enhance` = `true|false`、`asr_engine` = `funasr|moss`，缺省 `enhance` 跟随 profile、`asr_engine=funasr`，非法值 400 `invalid_option`）：流式读取（`UploadFile.file` 分块 1MB）写入 `upload_tmp/<uuid>`，同时累计字节数；超 `max_upload_mb` 返回 413。选项写入 `task.json.options`；对 `asr_engine=moss` 的任务基础设施校验（vLLM 二进制/模型目录存在，缺失 400 `moss_unavailable`）。
+- `GET /api/config` 返回 `processing_options=true`，用于区分支持六项处理选项的后端。
+- `POST /api/tasks`（multipart，字段 `file`；可选字段见 06 §1 的六个布尔开关、兼容字段 `enhance` = `true|false`、`asr_engine` = `funasr|moss`，缺省 `enhance` 跟随 profile、`asr_engine=funasr`，非法值 400 `invalid_option`）：流式读取（`UploadFile.file` 分块 1MB）写入 `upload_tmp/<uuid>`，同时累计字节数；超 `max_upload_mb` 返回 413。选项写入 `task.json.options`；对 `asr_engine=moss` 的任务基础设施校验（vLLM 二进制/模型目录存在，缺失 400 `moss_unavailable`）。
 - 文件名清洗：取 basename，去除路径分隔符与控制字符，保留扩展名；空名用 `audio.<ext>`；同名不覆盖（task_id 隔离）。
 - 检查磁盘剩余 `disk_min_free_gb`，不足返回 507。
 - 创建 task_id 与工作区、移动 tmp 文件到 `original/`，写 `task.json`（status `queued`），入队 MainJob，返回 `201 {task_id, status}`。
@@ -224,6 +232,8 @@ queued ──▶ running ──▶ done
 |---|---|
 | preprocess | 5 |
 | enhance | 30 |
+| super_resolution | 30 |
+| pre_loudness | 4 |
 | asr | 38 |
 | normalize+contiguity | 2 |
 | split | 22 |
@@ -276,7 +286,7 @@ def run_main(job, ctx):
 
 | 方法 | 路径 | 请求 | 响应 | 说明 |
 |---|---|---|---|---|
-| POST | `/api/tasks` | multipart `file`（+ 可选 `enhance`、`asr_engine`） | 201 `{task_id, status:"queued", filename}` | 上传并创建任务（选项见 06 §1） |
+| POST | `/api/tasks` | multipart `file`（+ 06 §1 处理选项与 `asr_engine`） | 201 `{task_id, status:"queued", filename}` | 上传并创建任务（选项见 06 §1） |
 | GET | `/api/tasks` | – | `[{task_id, filename, duration_ms, status, overall_percent, stage, created_at, updated_at}]` | 按创建时间倒序 |
 | GET | `/api/tasks/{task_id}` | – | TaskDetail（下表） | 轮询用 |
 | DELETE | `/api/tasks/{task_id}` | – | 204 | 删除工作区；queued/running 不允许（409） |

@@ -8,6 +8,7 @@ import type {
   Speaker,
   TaskDetail,
   TaskSummary,
+  TaskOptions,
 } from '../types'
 
 export function listTasks(): Promise<TaskSummary[]> {
@@ -42,7 +43,7 @@ export function uploadTask(
   file: File,
   onProgress?: (percent: number) => void,
   signal?: AbortSignal,
-  options?: { enhance?: boolean; asrEngine?: 'funasr' | 'moss' },
+  options?: TaskOptions,
 ): Promise<{ task_id: string; status: string; filename: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -70,11 +71,8 @@ export function uploadTask(
     xhr.onabort = () => reject(Object.assign(new Error('上传已取消'), { status: 0, code: 'aborted' }))
     const form = new FormData()
     form.append('file', file)
-    if (options?.enhance !== undefined) {
-      form.append('enhance', options.enhance ? 'true' : 'false')
-    }
-    if (options?.asrEngine) {
-      form.append('asr_engine', options.asrEngine)
+    for (const [name, value] of Object.entries(options ?? {})) {
+      if (value !== undefined) form.append(name, String(value))
     }
     xhr.send(form)
   })

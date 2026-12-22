@@ -226,7 +226,7 @@ def apply_gain_limiter(cfg: Config, src_wav: Path, dst_wav: Path, *, gain_db: fl
     """Apply gain then limiter to a WAV (re-encoded PCM s16le)."""
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_wav.with_name(dst_wav.stem + ".tmp" + dst_wav.suffix)
-    aff = f"volume={gain_db:.3f}dB,alimiter=limit={limit_linear:.4f}:level=false"
+    aff = f"volume={gain_db:.3f}dB,alimiter=limit={limit_linear:.4f}:level=false:latency=true"
     run_ffmpeg(
         cfg,
         ["-y", "-i", str(src_wav), "-vn", "-af", aff, "-c:a", "pcm_s16le", str(tmp)],

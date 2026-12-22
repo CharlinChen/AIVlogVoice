@@ -5,7 +5,7 @@
 
 ## 1. 管线总览
 
-> 任务级选项：`enhance`（预处理/降噪开关）与 `asr_engine`（`funasr` = 本文 VAD+ASR 方案 / `moss` = MOSS-ASR 方案）见 `06-moss-asr.md` §1。`enhance=false` 时跳过 Stage 2，后续使用 `audio_original_16k.wav`；`asr_engine=moss` 时 Stage 3 改用 MOSS-ASR（06 §2），Stage 4 之后（归一化/连续化/切分/编码/导出）共用。
+> 任务级选项：`enhance`（预处理/降噪开关）与 `asr_engine`（`funasr` = 本文 VAD+ASR 方案 / `moss` = MOSS-ASR 方案）见 `06-moss-asr.md` §1。`enhance=false` 时跳过 Stage 2，后续使用 `audio_original_16k.wav`；`asr_engine=moss` 时 Stage 3 改用 MOSS-ASR（06 §2），在连续化后对未判定说话人的片段执行一次放大、降噪与补识别（06 §2.7），随后共用切分、编码与导出流程。
 
 ```text
 原始音频（original/，任何 ffmpeg 可读格式）
@@ -112,7 +112,7 @@ enhancer.write(output, output_path=chunk_out)
 ## 5. 频谱超分 / 输出升采样（super_resolution.py）
 
 - 作用：把 16 kHz 片段音频升采样为 48 kHz 宽带音频（提升高频细节、使成品 MP3 为 48 kHz 宽带），对应需求中“超分”的频谱部分；响度部分见 §6。
-- **执行位置**：在输出阶段（§9 split / §10 重处理编码）**逐片段**执行，不在 ASR 之前执行——ASR 直接使用 16 kHz 增强音频，避免对每段重复加载模型（主流程只加载一次模型并由 worker 串行使用 GPU）。
+- **执行位置**：预处理勾选超分时按块处理整轨，未勾选时按后处理选项逐片段执行。ASR 使用 16 kHz 副本，避免对每段重复加载模型（主流程只加载一次模型并由 worker 串行使用 GPU）。
 - **仅对说话人片段**（`speaker_id` 非空）执行超分：非说话人片段（`non_speech` / 无说话人的 `low_confidence`）不做超分也不重采样，按 16 kHz 直接响度归一（默认跳过）并编码 MP3（`encode_mp3(sample_rate=16000)`）。说话人片段的成品 MP3 为 48 kHz（超分失败时降级重采样 48k）。
 - 适配层：ClearerVoice 的 `task="speech_super_resolution"`；模型名/输入输出采样率走配置 `sr.model`（默认 `MossFormer2_SR_48K`）、`sr.input_sr`（16000）、`sr.output_sr`（48000）。
 - 开关：`sr.enabled`（默认 `true`）。为 `false` 时输出阶段直接以 ffmpeg 重采样到 48 kHz（不加载 SR 模型），片段编码逻辑不变。
@@ -226,7 +226,9 @@ results = model.generate(
 
 ### 9.1 切分源
 
-默认从 `work/audio_enhanced.wav`（16 kHz 增强后音频）切取；配置 `split.source` 可为 `enhanced`（默认）或 `original`（`work/audio_original_16k.wav`）。切取命令使用精确时间：
+新任务从预处理后的全采样率音轨切片。没有预处理时使用原始单声道 WAV。已在整轨执行的步骤由分段继承，后处理仅补做用户勾选且尚未完成的步骤（06 §1）。说话人片段若需后处理增强，先按 `split.speaker_gain` 放大，再做降噪增强；超分使用 MossFormer2，未选超分时仍按成品编码采样率普通重采样；未选响度归一时直接编码。无说话人片段沿用原有策略，不额外做语音增强或超分，响度归一由 `apply_to_non_speech` 控制。补跑片段按 06 §2.7 处理。
+
+切取命令使用精确时间：
 
 ```bash
 ffmpeg -y -ss <start_ms/1000> -to <end_ms/1000> -i <source_16k.wav> -ac 1 -ar 16000 -c:a pcm_s16le <seg_tmp.wav>
@@ -252,7 +254,7 @@ ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 
 ### 9.3 并发与性能
 
-- 长音频片段数可能上千（尤其补 non_speech 后）：手机/长录音 2h → 语音句约数百到数千。逐片段升采样需要 GPU 模型，worker 内串行执行（单 GPU，不并发推理）；`sr.enabled=false` 时仅剩 ffmpeg 的切分/重采样/编码，使用线程池（`split.concurrency`，默认 4）并发。
+- 长音频片段数可能上千（尤其补 non_speech 后）：手机/长录音 2h → 语音句约数百到数千。逐片段升采样需要 GPU 模型，worker 内串行执行（单 GPU，不并发推理）；全程无说话人时仅剩 ffmpeg 的切分/重采样/编码，使用线程池（`split.concurrency`，默认 4）并发。
 - 逐段完成后更新内存进度（已完成片段数/总片段数），按 1% 粒度落盘。
 - 片段总数上限 `split.max_segments`（默认 5000）防止异常数据导致磁盘爆炸；超限时合并过短 non_speech 并告警。
 
@@ -279,11 +281,11 @@ ffmpeg -y -i <seg_processed_16k.wav> -c:a libmp3lame -q:a 4 -ar 16000 <out.mp3>
 
 流程（独立的高优先级任务 `SegmentReprocessJob`）：
 
-1. **切片**：从 `original/<源文件>` 切出 `[start_ms, end_ms]` 到 `work/raw_segments/<segment_id>_orig.wav`（保留原始多声道/采样率）。可按配置向前后扩展 `reprocess.context_pad_ms`（默认 0）以给增强模型上下文，但输出/时间戳只取目标区间。
+1. **切片**：从任务预处理结果（旧任务用原文件）切出 `[start_ms, end_ms]` 到 `work/raw_segments/<segment_id>_orig.wav`（保留原始多声道/采样率）。可按配置向前后扩展 `reprocess.context_pad_ms`（默认 0）以给增强模型上下文，但输出/时间戳只取目标区间。
 2. **转 16k**：生成单声道 16k WAV（ASR/增强输入）。
-3. **增强**（§4 模型，单段直接推理）：**仅对说话人片段**（有 `speaker_id` 或文本非空/被判为 speech）执行；背景/非说话人片段（`non_speech`、无说话人的片段）跳过增强，直接对 16k 原始切片做 ASR。若 `enhance.enabled=false` 或任务选项 `enhance=false` 跳过。
+3. **增强**：新任务继承整轨处理结果。旧任务（§4 模型，单段直接推理）：**仅对说话人片段**（有 `speaker_id` 或文本非空/被判为 speech）执行；背景/非说话人片段（`non_speech`、无说话人的片段）跳过增强，直接对 16k 原始切片做 ASR。若 `enhance.enabled=false` 或任务选项 `enhance=false` 跳过。
 4. **ASR**：**不运行说话人聚类**（不检查说话人、不改变聚类），沿用该片段原 `speaker_id`；调用 FunASR 时可不传 `spk_model`（仅 VAD+ASR+标点），用增强后（或跳过后原始）16k 单段音频识别，取文本与置信度；若识别出多个句子，文本按标点空格拼接，时间范围不超出原片段（取最早 start 与最晚 end 合并为一句）。任务选项 `asr_engine=moss` 时改走 MOSS-ASR（见 `06-moss-asr.md` §4）。
-5. **升采样 + 响度归一 + MP3 编码**：按 §5/§6/§9.2 对该片段 16k 结果逐片段升采样 48k、响度归一、编码 mp3，覆盖原 `audio_file`（原子替换：写临时文件后 `os.replace`）。
+5. **升采样 + 响度归一 + MP3 编码**：按 §9 继承任务整轨处理并执行剩余后处理，覆盖原 `audio_file`（原子替换：写临时文件后 `os.replace`）。
 6. **回写**：更新该 segment 的 `text`、`confidence`、`kind`（文本非空→`speech`；空且低置信→`low_confidence`/`non_speech` 判定规则见 §8）、`gain_db`、`reprocessed=true`、`reprocessed_at`、`audio_file`；`speaker_id` 默认保持原值（用户可在编辑页同时修改，随保存提交）。边界未变化时 `start_ms/end_ms` 不变。
 7. **边界变化处理**：若用户修改了 `start_ms/end_ms`，重处理成功后将该片段边界更新为新值并修补相邻段以保持连续性不变量：新边界覆盖到的邻居片段被裁剪或删除，新边界未覆盖的残余时间范围生成或调整相邻 `non_speech` 片段（沿用原 `segment_id` 的部分节点，新增节点按时间顺序重排 `segment_id` 的序号并同步重命名/移动其 mp3 文件；受影响的邻居若只是被裁剪则保留其 `segment_id`）。`result.json` 校验不变量通过后才原子写入，否则整个操作回滚为失败。
 

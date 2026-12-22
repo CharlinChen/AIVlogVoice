@@ -22,11 +22,12 @@ import numpy as np
 import soundfile as sf
 
 from backend.config import Config
+from backend.pipeline import contiguity, enhance, ffmpeg_utils, offsets
 from backend.pipeline.errors import PipelineError
 from backend.pipeline.models import fake_moss_segments
 from backend.services.progress import ProgressReporter
 from backend.services.vllm_server import MossServerError, get_vllm_manager
-from backend.services.workspace import Workspace, write_json_atomic
+from backend.services.workspace import Workspace, read_json, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -246,8 +247,7 @@ def convert_chunk_segments(
             # a sentence that starts in the prefix (reference tail) and spills into the chunk:
             # trim the prefix portion instead of dropping the real speech
             local_start = ref_total_ms
-        start = chunk_start_ms + (local_start - ref_total_ms)
-        end = chunk_start_ms + (local_end - ref_total_ms)
+        start, end = offsets.apply_offset(local_start, local_end, chunk_start_ms - ref_total_ms)
         if end <= start:
             continue
         speaker = mapping.get(seg["speaker"])
@@ -401,6 +401,8 @@ def transcribe_chunk(
 
 def _select_asr_source(ws: Workspace, cfg: Config, profile: dict[str, Any], state: dict[str, Any]) -> Path:
     """Pick the MOSS input audio: enhanced when the enhance stage ran, else original 16k."""
+    if state.get("prepared_source"):
+        return ws.resolve_existing(state["prepared_source"])
     source = str(profile["asr"].get("input_source") or "enhanced")
     candidates: list[str]
     if source == "original":
@@ -486,23 +488,9 @@ def _write_chunk_wav(
     sf.write(str(dst_wav), arr, SAMPLE_RATE, subtype="PCM_16")
 
 
-def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dict[str, Any]) -> None:
-    profile = state["profile"]
-    duration_ms = int(state["audio_duration_ms"])
-    moss_work = ws.work_dir / "moss"
-    if moss_work.exists():
-        shutil.rmtree(moss_work, ignore_errors=True)
-    (moss_work / "chunks").mkdir(parents=True, exist_ok=True)
-    (moss_work / "responses").mkdir(parents=True, exist_ok=True)
-    (moss_work / "refs").mkdir(parents=True, exist_ok=True)
-
-    src_wav = _select_asr_source(ws, cfg, profile, state)
-    moss_input = moss_work / "audio_moss_16k.wav"
-    if src_wav.resolve() != moss_input.resolve():
-        from backend.pipeline import ffmpeg_utils
-
-        ffmpeg_utils.to_wav_mono(cfg, src_wav, moss_input, sample_rate=SAMPLE_RATE)
-
+def _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
+                      mapper, ref_paths, progress=None, *, recovery=False):
+    """Transcribe one file on its local timeline, sharing references across files."""
     moss_cfg = _moss_cfg(cfg)
     chunk_ms = int(moss_cfg.get("chunk_ms", DEFAULT_CHUNK_MS))
     overlap_ms = int(moss_cfg.get("overlap_ms", DEFAULT_OVERLAP_MS))
@@ -516,29 +504,16 @@ def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: 
     total = len(chunks)
     logger.info("moss asr: %d chunk(s) for %dms audio", total, duration_ms)
 
-    if not cfg.fake_models:
-        progress.update(0.02, "启动/检查 vLLM 服务")
-        try:
-            base_url = get_vllm_manager(cfg).ensure_running()
-        except MossServerError as exc:
-            raise PipelineError("asr", f"moss_start_failed: {exc}") from exc
-    else:
-        base_url = "fake://moss"
-
-    mapper = SpeakerMapper()
-    ref_paths: dict[str, Path] = {}
     refs_meta: list[dict[str, Any]] = []
     chunk_meta: list[dict[str, Any]] = []
     per_chunk_segments: list[list[dict[str, Any]]] = []
 
     for k, chunk in enumerate(chunks):
-        progress.update(
-            0.05 + 0.85 * (k / max(total, 1)),
-            f"MOSS 识别分块 {k + 1}/{total}",
-        )
-        # --- reference prefix from known speakers (k >= 1)
+        if progress:
+            progress.update(0.05 + 0.85 * k / total, f"MOSS 识别分块 {k + 1}/{total}")
+        # --- reference prefix from known speakers
         ordered_refs: list[str] = [s for s in mapper.ref_speakers if s in ref_paths]
-        if k > 0 and ordered_refs:
+        if ordered_refs:
             prefix, ref_total_ms = build_reference_prefix(
                 [ref_paths[s] for s in ordered_refs],
                 gap_ms=gap_ms,
@@ -568,8 +543,14 @@ def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: 
         }
         response = transcribe_chunk(cfg, base_url, chunk_ctx, chunk_wav, prompt=prompt)
         write_json_atomic(moss_work / "responses" / f"chunk_{k:04d}.json", response)
+        if recovery and isinstance(response.get("segments"), list):
+            response = {"segments": [r for r in response["segments"] if isinstance(r, dict)
+                                     and str(r.get("speaker") or "").strip()]}
         raw_segments = parse_moss_response(response)
 
+        if recovery:  # recovery clips must stay within the original gap
+            raw_segments = [r for r in raw_segments
+                            if ref_total_ms <= r["start_ms"] < ref_total_ms + chunk["end_ms"] - chunk["start_ms"]]
         labels_in_order: list[str] = []
         for seg in raw_segments:
             # labels inside the reference prefix are dropped; skip them for mapping order
@@ -626,6 +607,40 @@ def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: 
             write_json_atomic(moss_work / "refs" / "meta.json", refs_meta)
 
     merged = merge_chunk_segments(chunks, per_chunk_segments)
+    write_json_atomic(
+        moss_work / "chunk_meta.json",
+        [{"index": c["index"], "start_ms": c["start_ms"], "end_ms": c["end_ms"],
+          "ref_total_ms": c["ref_total_ms"], "ref_speakers": c["ref_speakers"]} for c in chunk_meta],
+    )
+    return merged
+
+
+def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dict[str, Any]) -> None:
+    profile = state["profile"]
+    duration_ms = int(state["audio_duration_ms"])
+    moss_work = ws.work_dir / "moss"
+    if moss_work.exists():
+        shutil.rmtree(moss_work, ignore_errors=True)
+    (moss_work / "chunks").mkdir(parents=True, exist_ok=True)
+    (moss_work / "responses").mkdir(parents=True, exist_ok=True)
+    (moss_work / "refs").mkdir(parents=True, exist_ok=True)
+
+    src_wav = _select_asr_source(ws, cfg, profile, state)
+    moss_input = moss_work / "audio_moss_16k.wav"
+    if src_wav.resolve() != moss_input.resolve():
+        ffmpeg_utils.to_wav_mono(cfg, src_wav, moss_input, sample_rate=SAMPLE_RATE)
+
+    if not cfg.fake_models:
+        progress.update(0.02, "启动/检查 vLLM 服务")
+        try:
+            base_url = get_vllm_manager(cfg).ensure_running()
+        except MossServerError as exc:
+            raise PipelineError("asr", f"moss_start_failed: {exc}") from exc
+    else:
+        base_url = "fake://moss"
+
+    merged = _transcribe_audio(ws, cfg, moss_work, moss_input, duration_ms, base_url,
+                               SpeakerMapper(), {}, progress)
     sentences: list[dict[str, Any]] = []
     for idx, seg in enumerate(merged):
         sentences.append(
@@ -638,16 +653,68 @@ def run_moss_asr(ws: Workspace, progress: ProgressReporter, cfg: Config, state: 
                 "confidence": None,
             }
         )
-    write_json_atomic(
-        moss_work / "chunk_meta.json",
-        [{"index": c["index"], "start_ms": c["start_ms"], "end_ms": c["end_ms"],
-          "ref_total_ms": c["ref_total_ms"], "ref_speakers": c["ref_speakers"]} for c in chunk_meta],
-    )
     state["asr_raw"] = {"sentences": sentences, "vad_regions": []}
     state["asr_input"] = ws.rel(moss_input)
     write_json_atomic(ws.work_dir / "asr_raw.json", state["asr_raw"])
     state["timings"]["asr"] = time.time()
     progress.update(1.0, f"MOSS ASR 完成 ({len(sentences)} 句)")
+
+
+def recover_gaps(ws, progress, cfg, state, segments):
+    """Replace only first-pass gaps. Commit new references only after successful recognition."""
+    options = _moss_cfg(cfg).get("recovery", {})
+    candidates = {i for i, seg in enumerate(segments) if seg.get("speaker_id") is None
+                  and seg["end_ms"] - seg["start_ms"] >= options.get("min_ms", 500)}
+    if not candidates:
+        return segments
+    state["moss_recovery"] = True
+    root = ws.work_dir / "moss"
+    refs = {r["speaker_id"]: ws.resolve(r["path"]) for r in read_json(root / "refs/meta.json", [])}
+    known = set(refs) | {s["speaker_id"] for s in segments if s.get("speaker_id")}
+    next_id = 1 + max((int(s[8:]) for s in known if s.startswith("speaker_") and s[8:].isdigit()), default=-1)
+    refs = {key: path for key, path in refs.items() if path.is_file()}
+    result = []
+    limit = int(cfg.pipeline.get("max_segments", 5000))
+    done = 0
+    for i, gap in enumerate(segments):
+        if i not in candidates:
+            result.append(gap)
+            continue
+        progress.update(done / len(candidates), f"MOSS 放大降噪补识别 {done + 1}/{len(candidates)}")
+        done += 1
+        folder = root / "recovery" / str(i)
+        try:
+            (folder / "responses").mkdir(parents=True, exist_ok=True)
+            wav = enhance.enhance_speaker_interval(
+                ws, cfg, state["models"], state["profile"], gap["start_ms"], gap["end_ms"], folder
+            )
+            mapper = SpeakerMapper()
+            mapper.ref_speakers = list(refs)
+            mapper.next_index = next_id
+            paths = refs.copy()
+            duration = gap["end_ms"] - gap["start_ms"]
+            url = "fake://moss" if cfg.fake_models else get_vllm_manager(cfg).ensure_running()
+            sentences = _transcribe_audio(ws, cfg, folder, wav, duration, url, mapper, paths, recovery=True)
+            parts, _ = contiguity.build_contiguous_segments(
+                sentences, audio_duration_ms=duration, bridge_gap_ms=0, max_segments=0,
+                min_non_speech_ms=int(cfg.pipeline.get("min_non_speech_ms", 100)))
+            if not any(p.get("speaker_id") for p in parts):
+                result.append(gap)
+                continue
+            if limit > 0 and len(result) + len(parts) + len(segments) - i - 1 > limit:
+                raise ValueError("recovery would exceed max_segments")
+            for part in parts:
+                start, end = part["start_ms"], part["end_ms"]
+                if part.get("speaker_id"):
+                    part["_recovered_audio"] = (wav, start, end)
+                part["start_ms"], part["end_ms"] = offsets.apply_offset(start, end, gap["start_ms"])
+            result.extend(parts)
+            refs, next_id = paths, mapper.next_index
+        except Exception as exc:
+            logger.exception("MOSS recovery failed at %sms", gap["start_ms"])
+            ws.append_task_event("normalize+contiguity", "moss_recovery_failed", f"{i}: {exc}")
+            result.append(gap)
+    return result
 
 
 # ---------------------------------------------------------------- reprocess support

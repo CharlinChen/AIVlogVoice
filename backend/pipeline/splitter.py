@@ -16,8 +16,9 @@ from typing import Any
 import soundfile as sf
 
 from backend.config import Config
-from backend.pipeline import ffmpeg_utils, loudness
+from backend.pipeline import enhance, ffmpeg_utils, loudness
 from backend.pipeline.errors import PipelineError
+from backend.pipeline.options import remaining_steps
 from backend.services.progress import ProgressReporter
 from backend.services.workspace import Workspace
 
@@ -36,12 +37,14 @@ def audio_rel_path(speaker_id: str | None, segment_id: str) -> str:
 
 
 def select_split_source(ws: Workspace, cfg: Config, state: dict[str, Any]) -> Path:
-    """Pick the 16 kHz source audio for segment cutting.
+    """Pick the prepared track for cutting, preserving its sample rate.
 
     Default prefers the enhanced 16 kHz audio (so output keeps the denoised voice);
     when enhancement is disabled/unavailable falls back to the original 16 kHz WAV.
     ``split.source: "original"`` forces the original 16 kHz WAV.
     """
+    if state.get("prepared_source"):
+        return ws.resolve_existing(state["prepared_source"])
     configured = str(cfg.split.get("source") or "enhanced")
     if configured == "original":
         candidates = [state.get("audio_original_16k"), state.get("audio_enhanced")]
@@ -105,25 +108,24 @@ def render_segment_audio(
     segment_id: str,
     dst_mp3: Path,
     speaker_id: str | None = None,
+    steps: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
-    """Render one 16 kHz segment WAV to MP3.
-
-    Only speaker segments (``speaker_id`` non-null) are upsampled with
-    MossFormer2_SR_48K (16k -> 48k) before loudness normalize + MP3 encode.
-    Non-speaker segments (non_speech / no speaker) skip both SR and resampling:
-    they are loudness-normalized and encoded directly at 16 kHz.
-    """
+    """Only run effects not yet applied to this track, then encode the segment."""
     with tempfile.TemporaryDirectory(prefix="aivlog-enc-", dir=str(ws.work_dir)) as tmp:
         tmp_dir = Path(tmp)
-        if speaker_id:
+        work_wav = src_16k
+        if speaker_id and (steps is None or steps["sr"]):
             work_wav = tmp_dir / f"{segment_id}_48k.wav"
             _sr_or_resample_48k(cfg, models, profile, src_16k, work_wav, segment_id=segment_id, ws=ws)
-            mp3_sr: int | None = None  # encode at encode.sample_rate (48 kHz)
-        else:
-            work_wav = src_16k
-            mp3_sr = 16000  # no SR / no resample for non-speaker segments
-        norm_wav = tmp_dir / f"{segment_id}_norm.wav"
-        stats = loudness.normalize_segment_wav(cfg, work_wav, norm_wav, kind=kind)
+        # Preserve the full-band track when SR was already applied before ASR.
+        mp3_sr = None if speaker_id else sf.info(work_wav).samplerate
+        norm_wav = work_wav
+        stats = {"gain_db": 0.0, "measured_lufs": None, "measured_peak_db": None}
+        if steps is None or steps["loudness"]:
+            norm_wav = tmp_dir / f"{segment_id}_norm.wav"
+            stats = loudness.normalize_segment_wav(
+                cfg, work_wav, norm_wav, kind=kind, enabled=True if steps else None
+            )
         dst_mp3.parent.mkdir(parents=True, exist_ok=True)
         tmp_mp3 = dst_mp3.with_name(dst_mp3.stem + ".tmp.mp3")
         ffmpeg_utils.encode_mp3(cfg, norm_wav, tmp_mp3, sample_rate=mp3_sr)
@@ -144,16 +146,25 @@ def process_segment_audio(
     kind: str,
     speaker_id: str | None,
     out_path: Path | None = None,
+    already_enhanced: bool = False,
+    steps: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
-    """Cut 16k -> per-segment SR to 48k -> loudness-normalize -> MP3 encode; returns stats."""
+    """Cut the selected source and apply outstanding effects before encoding."""
     with tempfile.TemporaryDirectory(prefix="aivlog-seg-", dir=str(ws.work_dir)) as tmp:
         tmp_dir = Path(tmp)
-        raw_wav = tmp_dir / f"{segment_id}_raw16k.wav"
-        ffmpeg_utils.cut_wav(cfg, source_wav, raw_wav, start_ms=start_ms, end_ms=end_ms, sample_rate=16000, channels=1)
+        if speaker_id and not already_enhanced and (steps is None or steps["enhance"]):
+            raw_wav = enhance.enhance_speaker_interval(
+                ws, cfg, models, profile, start_ms, end_ms, tmp_dir, source=source_wav if steps else None
+            )
+        else:
+            rate = sf.info(source_wav).samplerate if steps and not steps["sr"] else 16000
+            raw_wav = tmp_dir / f"{segment_id}_raw.wav"
+            ffmpeg_utils.cut_wav(cfg, source_wav, raw_wav, start_ms=start_ms, end_ms=end_ms,
+                                 sample_rate=rate, channels=1)
         dst = out_path or ws.resolve(audio_rel_path(speaker_id, segment_id))
         stats = render_segment_audio(
             cfg, ws, models, profile, raw_wav,
-            kind=kind, segment_id=segment_id, dst_mp3=dst, speaker_id=speaker_id,
+            kind=kind, segment_id=segment_id, dst_mp3=dst, speaker_id=speaker_id, steps=steps,
         )
         # duration check
         info = sf.info(str(raw_wav))
@@ -193,10 +204,9 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
         shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    sr_enabled = bool((profile.get("sr") or {}).get("enabled", True))
-    # GPU upsampling is serialized on the worker thread; only the CPU-only ffmpeg steps
-    # (cut / loudness / encode) may run concurrently when SR is disabled.
-    concurrency = 1 if sr_enabled else max(1, min(8, int(cfg.split.get("concurrency", 4))))
+    # Enhancement and SR share cached models. Only all-background jobs are CPU-only.
+    has_speech = any(seg.get("speaker_id") for seg in segments)
+    concurrency = 1 if has_speech else max(1, min(8, int(cfg.split.get("concurrency", 4))))
     done = 0
     errors: list[str] = []
 
@@ -207,17 +217,20 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
     (output_dir / "non_speech").mkdir(parents=True, exist_ok=True)
 
     def worker(seg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        source, start, end = seg.get("_recovered_audio", (source_wav, seg["start_ms"], seg["end_ms"]))
         stats = process_segment_audio(
             cfg,
             ws,
             models,
             profile,
-            source_wav,
+            source,
             segment_id=seg["segment_id"],
-            start_ms=seg["start_ms"],
-            end_ms=seg["end_ms"],
+            start_ms=start,
+            end_ms=end,
             kind=seg["kind"],
             speaker_id=seg.get("speaker_id"),
+            already_enhanced="_recovered_audio" in seg,
+            steps=remaining_steps(state.get("options", {}), recovered="_recovered_audio" in seg),
         )
         return seg, stats
 
@@ -227,7 +240,7 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
                 s, stats = worker(seg)
                 _apply_stats(s, stats)
                 done += 1
-                progress.update(done / total, f"片段升采样与编码 {done}/{total}")
+                progress.update(done / total, f"片段后处理与编码 {done}/{total}")
         else:
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures = [pool.submit(worker, seg) for seg in segments]
@@ -239,7 +252,7 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
                         errors.append(str(exc))
                         logger.warning("segment split failed: %s", exc)
                     done += 1
-                    progress.update(min(0.99, done / total), f"片段升采样与编码 {done}/{total}")
+                    progress.update(min(0.99, done / total), f"片段后处理与编码 {done}/{total}")
     except Exception as exc:  # noqa: BLE001
         raise PipelineError("split", f"split failed: {exc}") from exc
     if errors and len(errors) == total:

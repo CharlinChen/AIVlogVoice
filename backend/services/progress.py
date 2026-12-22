@@ -7,10 +7,12 @@ from typing import Any
 
 from backend.services.workspace import Workspace
 
-# stage name -> weight (sum = 100)
+# stage name -> relative weight of each active stage
 STAGE_WEIGHTS: dict[str, int] = {
     "preprocess": 5,
     "enhance": 30,
+    "super_resolution": 30,
+    "pre_loudness": 4,
     "asr": 38,
     "normalize+contiguity": 2,
     "split": 22,
@@ -20,7 +22,8 @@ STAGE_WEIGHTS: dict[str, int] = {
 STAGE_LABELS: dict[str, str] = {
     "preprocess": "预处理音频",
     "enhance": "降噪/人声增强",
-    "super_resolution": "频谱超分（逐片段）",
+    "super_resolution": "整轨超分",
+    "pre_loudness": "整轨响度归一",
     "asr": "ASR 语音识别与说话人聚类",
     "normalize+contiguity": "时间轴归一化与连续化",
     "split": "片段升采样、响度归一与 MP3 编码",

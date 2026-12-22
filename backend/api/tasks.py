@@ -97,6 +97,12 @@ async def upload_task(
     request: Request,
     file: UploadFile = File(...),
     enhance: str | None = Form(default=None),
+    pre_enhance: str | None = Form(default=None),
+    pre_sr: str | None = Form(default=None),
+    pre_loudness: str | None = Form(default=None),
+    post_enhance: str | None = Form(default=None),
+    post_sr: str | None = Form(default=None),
+    post_loudness: str | None = Form(default=None),
     asr_engine: str | None = Form(default=None),
 ) -> dict[str, Any]:
     state = get_state(request)
@@ -104,7 +110,11 @@ async def upload_task(
     # task-level options (docs/design/06 §1)
     try:
         options = parse_upload_options(
-            cfg.profile(), enhance_raw=enhance, asr_engine_raw=asr_engine
+            cfg.profile(), enhance_raw=enhance, asr_engine_raw=asr_engine,
+            processing={
+                "pre_enhance": pre_enhance, "pre_sr": pre_sr, "pre_loudness": pre_loudness,
+                "post_enhance": post_enhance, "post_sr": post_sr, "post_loudness": post_loudness,
+            },
         )
     except InvalidOption as exc:
         raise api_error(400, "invalid_option", str(exc)) from exc
@@ -308,6 +318,7 @@ def download_export(request: Request, task_id: str, filename: str):
 def get_public_config(request: Request) -> dict[str, Any]:
     state = get_state(request)
     data = state.cfg.public_config()
+    data["processing_options"] = True
     ok, reason = moss_available(state.cfg)
     data["moss"] = {
         "available": ok,

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteTask, getPublicConfig, listTasks, retryTask, uploadTask } from '../api/tasks'
 import { getMossStatus, stopMossService } from '../api/moss'
-import type { AsrEngine, MossStatus, PublicConfig, TaskSummary } from '../types'
+import type { AsrEngine, MossStatus, PublicConfig, TaskOptions, TaskSummary } from '../types'
 import { errorMessage } from '../api/client'
 import { formatDateTime, formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
 import ProgressBar from '../components/ProgressBar.vue'
@@ -19,7 +19,23 @@ const toast = ref<{ text: string; error?: boolean } | null>(null)
 const uploads = ref<{ name: string; percent: number; abort: () => void; status: 'uploading' | 'done' | 'error' | 'aborted'; error?: string }[]>([])
 
 // task-level options (docs/design/06 §1)
-const enhance = ref(true)
+const effects = [
+  { key: 'enhance', name: '降噪 + 人声增强', short: '增强' },
+  { key: 'sr', name: '超分', short: '超分' },
+  { key: 'loudness', name: '响度归一', short: '归一' },
+] as const
+const pre = reactive({ enhance: true, sr: false, loudness: false })
+const post = reactive({ enhance: true, sr: true, loudness: true })
+
+function processingOptions(): TaskOptions {
+  if (config.value && !config.value.processing_options) return { enhance: pre.enhance, asr_engine: asrEngine.value }
+  const options: TaskOptions = { asr_engine: asrEngine.value }
+  for (const { key } of effects) {
+    options[`pre_${key}`] = pre[key]
+    options[`post_${key}`] = pre[key] || post[key]
+  }
+  return options
+}
 const asrEngine = ref<AsrEngine>('funasr')
 const mossStatus = ref<MossStatus | null>(null)
 const mossStopping = ref(false)
@@ -61,7 +77,7 @@ async function uploadOne(file: File) {
         entry.percent = p
       },
       controller.signal,
-      { enhance: enhance.value, asrEngine: asrEngine.value },
+      processingOptions(),
     )
     entry.status = 'done'
     showToast(`已上传 ${file.name}，开始处理`)
@@ -144,7 +160,12 @@ async function onStopMoss() {
 function optionLabel(task: TaskSummary): string {
   const opt = task.options || {}
   const engine = opt.asr_engine === 'moss' ? 'MOSS' : 'VAD+ASR'
-  const enh = opt.enhance === false ? '降噪关' : '降噪开'
+  if (opt.pre_enhance !== undefined) {
+    const selected = (stage: 'pre' | 'post') =>
+      effects.filter(({ key }) => opt[`${stage}_${key}`]).map(e => e.short).join('、') || '无'
+    return `${engine} · 预处理 ${selected('pre')} · 后处理 ${selected('post')}`
+  }
+  const enh = opt.enhance === false ? '识别前降噪关' : '识别前降噪开'
   return `${engine} · ${enh}`
 }
 
@@ -165,9 +186,6 @@ function mossStateLabel(s: MossStatus | null): string {
 onMounted(async () => {
   try {
     config.value = await getPublicConfig()
-    if (config.value?.profile) {
-      enhance.value = config.value.profile.enhance?.enabled !== false
-    }
   } catch {
     config.value = null
   }
@@ -199,12 +217,29 @@ onMounted(async () => {
 
     <section class="card upload-card">
       <div class="options">
-        <div class="option-row">
-          <label class="option-label">预处理（降噪 / 人声增强）</label>
-          <label class="option-check">
-            <input v-model="enhance" type="checkbox" :disabled="config ? !config.profile.enhance.enabled : false" />
-            <span>{{ config && !config.profile.enhance.enabled ? '配置已关闭增强（profile）' : '上传后先降噪再识别（取消勾选则用原始音频）' }}</span>
+        <div v-if="config && !config.processing_options" class="option-row">
+          <label class="option-check"><input v-model="pre.enhance" type="checkbox" />识别前降噪 + 人声增强</label>
+          <span class="muted">当前后端仅支持识别前降噪，重启后端后可分别设置预处理和后处理。</span>
+        </div>
+        <div v-else class="processing-grid">
+          <span class="option-label">预处理</span>
+          <label v-for="effect in effects" :key="'pre-' + effect.key" class="option-check">
+            <input v-model="pre[effect.key]" type="checkbox" :aria-label="'预处理 ' + effect.name" />
+            {{ effect.name }}
           </label>
+          <span class="option-label">后处理</span>
+          <label v-for="effect in effects" :key="'post-' + effect.key" class="option-check"
+                 :class="{ inherited: pre[effect.key] }"
+                 :title="pre[effect.key] ? '已在预处理完成，取消上方勾选后可调整' : undefined">
+            <input type="checkbox" :aria-label="'后处理 ' + effect.name"
+                   :checked="pre[effect.key] || post[effect.key]" :disabled="pre[effect.key]"
+                   @change="post[effect.key] = ($event.target as HTMLInputElement).checked" />
+            {{ effect.name }}
+          </label>
+        </div>
+        <div v-if="config?.processing_options" class="muted processing-note">
+          预处理用于识别前的整段音频。说话人片段继承已勾选项，只补做其余选中的后处理。
+          <span v-if="asrEngine === 'moss'">MOSS 未识别片段固定放大、降噪后补识别一次，不受以上选项影响。</span>
         </div>
         <div class="option-row">
           <label class="option-label">ASR 方案</label>
@@ -406,6 +441,21 @@ button.link {
   gap: 6px;
   font-size: 13px;
   cursor: pointer;
+}
+.processing-grid {
+  display: grid;
+  grid-template-columns: 160px max-content max-content max-content;
+  align-items: center;
+  gap: 10px 12px;
+}
+.processing-grid input { margin: 0; accent-color: var(--primary, #4458d9); }
+.inherited { cursor: default; color: var(--muted); }
+.processing-note { font-size: 12px; line-height: 1.6; }
+.processing-note span { display: block; }
+@media (max-width: 650px) {
+  .processing-grid { grid-template-columns: max-content 1fr auto auto; gap: 10px 8px; }
+  .processing-grid .option-label { min-width: 0; }
+  .processing-grid .option-check { font-size: 12px; gap: 4px; }
 }
 .option-radios {
   display: flex;

@@ -73,6 +73,8 @@ class EncodeConfigSnapshot(BaseModel):
 
 class PipelineConfigSnapshot(BaseModel):
     enhance: EnhanceConfigSnapshot
+    processing: Optional[dict[str, bool]] = None
+    speaker_output: Optional[EnhanceConfigSnapshot] = None
     sr: SrConfigSnapshot
     asr: AsrConfigSnapshot
     loudness: LoudnessConfigSnapshot

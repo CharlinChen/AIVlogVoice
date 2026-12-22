@@ -94,8 +94,11 @@ encode:
   sample_rate: 48000
 
 split:
-  source: enhanced                   # enhanced（降噪后 16k，默认）| original（原始 16k）；输出阶段逐片段升采样 48k
-  concurrency: 4                     # sr.enabled=true 时 GPU 串行=1；关闭升采样时生效
+  speaker_gain:
+    max_gain_db: 24
+    peak_dbfs: -1
+  source: enhanced                   # 无说话人片段音源，enhanced 或 original
+  concurrency: 4                     # 仅全程无说话人时并发切片
 
 reprocess:
   max_segment_ms: 60000
@@ -103,6 +106,8 @@ reprocess:
   context_pad_ms: 0
 
 moss:                              # MOSS-ASR 方案（任务选项 asr_engine=moss 时生效，见 docs/design/06）
+  recovery:
+    min_ms: 500
   chunk_ms: 300000                 # 5 分钟分块
   overlap_ms: 10000                # 相邻块重叠 10 s
   reference:

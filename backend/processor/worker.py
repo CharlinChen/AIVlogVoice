@@ -16,9 +16,9 @@ from backend.pipeline import (
     splitter,
 )
 from backend.pipeline.errors import PipelineError
-from backend.pipeline.main_runner import run_main_pipeline
+from backend.pipeline.main_runner import active_stages, run_main_pipeline
 from backend.pipeline.models import ModelCache
-from backend.pipeline.options import effective_enhance, resolve_task_options
+from backend.pipeline.options import prepared_source, remaining_steps, resolve_task_options
 from backend.pipeline.reprocess import (
     apply_boundary_change,
     reprocess_segment_clip,
@@ -67,9 +67,9 @@ def run_main_job(job: Job, ctx: WorkerContext) -> None:
         task["status"] = "running"
         ws.save_task(task)
         ws.append_task_event("task", "running", "main pipeline started")
-        progress = ProgressReporter(ws)
-        progress.set_status("running", "开始处理")
         options = resolve_task_options(task, cfg.profile())
+        progress = ProgressReporter(ws, active_stages=active_stages(cfg, cfg.profile(), options))
+        progress.set_status("running", "开始处理")
         engine = options["asr_engine"]
         mgr = get_vllm_manager(cfg)
         if engine == "moss":
@@ -142,9 +142,14 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
             return
         profile = cfg.profile()
         options = resolve_task_options(task, profile)
+        steps = remaining_steps(options)
+        if steps is not None:
+            profile["sr"]["enabled"] = options["post_sr"]
         start_ms = int(payload.get("start_ms", segment["start_ms"]))
         end_ms = int(payload.get("end_ms", segment["end_ms"]))
         source_rel = result.get("source_file") or task.get("source_path") or ""
+        if steps is not None:
+            source_rel = prepared_source(options)
         audio_duration_ms = int(result.get("audio_duration_ms") or 0)
         update_op(status="running", stage="prepare", progress=2.0, start_ms=start_ms, end_ms=end_ms, error=None)
         ws.append_task_event("reprocess", "started", f"{segment_id} op={op_id} [{start_ms},{end_ms})")
@@ -175,20 +180,25 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
                     start_ms=start_ms,
                     end_ms=end_ms,
                     audio_duration_ms=audio_duration_ms,
-                    enhance=bool(options["enhance"])
+                    enhance=steps is None and bool(options["enhance"])
                     and (bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip())),
                     asr_engine=engine,
                     progress_cb=on_progress,
                     temp_root=temp_root,
                 )
                 update_op(stage="encode", progress=88.0)
-                processed_wav: Path = clip["processed_wav"]
                 mp3_tmp = temp_root / "out.mp3"
-                loud_stats = splitter.render_segment_audio(
-                    cfg, ws, ctx.models, profile, processed_wav,
-                    kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
-                    speaker_id=segment.get("speaker_id"),
-                )
+                if steps is not None or segment.get("speaker_id"):
+                    loud_stats = splitter.process_segment_audio(
+                        cfg, ws, ctx.models, profile, ws.resolve_existing(source_rel),
+                        segment_id=segment_id, start_ms=start_ms, end_ms=end_ms,
+                        kind=clip["kind"], speaker_id=segment.get("speaker_id"), out_path=mp3_tmp, steps=steps,
+                    )
+                else:
+                    loud_stats = splitter.render_segment_audio(
+                        cfg, ws, ctx.models, profile, clip["processed_wav"],
+                        kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
+                    )
                 if not mp3_tmp.is_file() or mp3_tmp.stat().st_size == 0:
                     raise RuntimeError("mp3 encode produced empty file")
 
@@ -265,8 +275,14 @@ def _commit_reprocess(
 
     # render affected neighbor segments' mp3 into temp files (target mp3 already at mp3_tmp)
     rendered: list[tuple[Path, dict[str, Any]]] = []
-    source_wav = splitter.select_split_source(ws, cfg, _split_state_from_manifest(ws))
     profile = cfg.profile()
+    options = resolve_task_options(ws.read_task(), profile)
+    steps = remaining_steps(options)
+    if steps is not None:
+        profile["sr"]["enabled"] = options["post_sr"]
+        source_wav = ws.resolve_existing(prepared_source(options))
+    else:
+        source_wav = splitter.select_split_source(ws, cfg, _split_state_from_manifest(ws))
     for aff in affected:
         aff_id = aff["segment_id"]
         if aff_id == segment_id:
@@ -277,7 +293,7 @@ def _commit_reprocess(
             cfg, ws, ctx.models, profile, source_wav,
             segment_id=aff_id, start_ms=aff["start_ms"], end_ms=aff["end_ms"],
             kind=aff.get("kind", "non_speech"), speaker_id=aff.get("speaker_id"),
-            out_path=out_tmp,
+            out_path=out_tmp, steps=steps,
         )
         rendered.append((out_tmp, aff))
 

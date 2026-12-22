@@ -34,6 +34,8 @@ export interface Speaker {
 
 export interface PipelineConfigSnapshot {
   enhance: { enabled: boolean; model: string | null }
+  processing?: TaskOptions | null
+  speaker_output?: { enabled: boolean; model: string | null } | null
   sr: { enabled: boolean; model: string | null; output_sr: number | null }
   asr: { engine?: string; model: string; device: string; input_source: string; spk_mode: string }
   loudness: { enabled: boolean; target_lufs: number; max_gain_db: number; peak_limit_db: number }
@@ -80,6 +82,12 @@ export interface TaskSummary {
 
 export interface TaskOptions {
   enhance?: boolean
+  pre_enhance?: boolean
+  pre_sr?: boolean
+  pre_loudness?: boolean
+  post_enhance?: boolean
+  post_sr?: boolean
+  post_loudness?: boolean
   asr_engine?: AsrEngine
 }
 
@@ -142,6 +150,7 @@ export interface ExportMeta {
 }
 
 export interface PublicConfig {
+  processing_options?: boolean
   model_profile: string
   profiles: string[]
   profile: {

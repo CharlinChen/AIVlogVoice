@@ -1,10 +1,4 @@
-"""Speech super-resolution helper (16 kHz -> 48 kHz) via ClearerVoice.
-
-Used per segment in the output/split stage and in segment reprocessing (see
-docs/design/01 §5, §9). ``superresolve_file`` upsamples one WAV; the legacy
-full-audio chunked runner is kept for offline/CLI use only and is not part of
-the main pipeline.
-"""
+"""MossFormer2 super-resolution for whole-track preprocessing or individual segments."""
 from __future__ import annotations
 
 import logging
@@ -98,37 +92,37 @@ def run_super_resolution(ws: Workspace, progress: ProgressReporter, cfg: Config,
     total = len(windows)
     tmp_dir = ws.work_dir / "_chunks" / "sr"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    chunk_arrays: list[np.ndarray] = []
     try:
-        for i, win in enumerate(windows):
-            chunk_in = tmp_dir / f"in_{i:04d}.wav"
-            chunk_out = tmp_dir / f"out_{i:04d}.wav"
-            ffmpeg_utils.cut_wav(
-                cfg, src_wav, chunk_in, start_ms=win.start_ms, end_ms=win.end_ms,
-                sample_rate=int(sr_cfg.get("input_sr") or 16000), channels=1,
-            )
-            superresolve_file(
-                cfg, state["models"], chunk_in, chunk_out,
-                model_name=model_name, input_sr=int(sr_cfg.get("input_sr") or 16000), output_sr=output_sr,
-            )
-            data, sr = sf.read(str(chunk_out), dtype="float32", always_2d=False)
-            if data.ndim > 1:
-                data = data[:, 0]
-            chunk_arrays.append(np.asarray(data, dtype=np.float32))
-            progress.update((i + 1) / max(total, 1), f"超分分块 {i + 1}/{total}")
-        merged = offsets.merge_audio_chunks(
-            chunk_arrays, windows, sr=output_sr, chunk_ms=chunk_ms, overlap_ms=overlap_ms
-        )
-        expected = int(round(duration_ms * output_sr / 1000.0))
-        aligned, mismatch = offsets.align_audio_length(merged, expected, stage="super_resolution")
-        if mismatch:
-            state["sr_length_mismatch"] = True
-            ws.append_task_event("super_resolution", "length_mismatch", f"aligned to {expected} samples")
-        sf.write(str(dst_wav), aligned, output_sr, subtype="PCM_16")
+        # Stream overlapping chunks so two-hour recordings need only one window of RAM.
+        with sf.SoundFile(src_wav) as source, sf.SoundFile(dst_wav, "w", output_sr, 1, subtype="PCM_16") as dst:
+            tail = np.empty(0, dtype=np.float32)
+            for i, win in enumerate(windows):
+                chunk_in, chunk_out = tmp_dir / "input.wav", tmp_dir / "output.wav"
+                source.seek(win.start_ms * source.samplerate // 1000)
+                duration = win.end_ms - win.start_ms
+                samples = source.read(duration * source.samplerate // 1000, dtype="float32")
+                sf.write(chunk_in, samples, source.samplerate)
+                superresolve_file(
+                    cfg, state["models"], chunk_in, chunk_out, model_name=model_name,
+                    input_sr=source.samplerate, output_sr=output_sr,
+                )
+                data, rate = sf.read(chunk_out, dtype="float32")
+                if rate != output_sr or data.ndim != 1 or not data.size or not np.isfinite(data).all():
+                    raise ValueError("invalid super-resolution audio")
+                count = duration * output_sr // 1000
+                data = np.pad(data[:count], (0, max(0, count - len(data))))
+                if tail.size:
+                    fade = np.linspace(0, 1, tail.size, endpoint=False)
+                    data[:tail.size] = tail * (1 - fade) + data[:tail.size] * fade
+                n = count if i + 1 == total else (windows[i + 1].start_ms - win.start_ms) * output_sr // 1000
+                dst.write(data[:n])
+                tail = data[n:]
+                progress.update((i + 1) / total, f"超分分块 {i + 1}/{total}")
     except Exception as exc:  # noqa: BLE001
         # SR failure must NOT block the pipeline: fall back to resampling enhanced audio
         logger.warning("super-resolution failed, falling back to resampled enhanced audio: %s", exc)
         ws.append_task_event("super_resolution", "sr_skipped", str(exc))
+        state["audio_superres"] = ws.rel(dst_wav)
         state["sr_skipped"] = True
         state["sr_skipped_reason"] = f"failure: {exc}"
         state["sr_applied"] = False

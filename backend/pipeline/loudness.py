@@ -56,10 +56,12 @@ def normalize_segment_wav(
     dst_wav: Path,
     *,
     kind: str,
+    enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Measure loudness of a segment WAV and write gain-applied WAV; returns stats."""
     loud_cfg = cfg.loudness
-    enabled = bool(loud_cfg.get("enabled", True))
+    if enabled is None:
+        enabled = bool(loud_cfg.get("enabled", True))
     target = float(loud_cfg.get("target_lufs", -16.0))
     min_gain = float(loud_cfg.get("min_gain_db", -12.0))
     max_gain = float(loud_cfg.get("max_gain_db", 18.0))

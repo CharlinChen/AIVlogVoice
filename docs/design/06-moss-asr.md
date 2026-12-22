@@ -2,14 +2,16 @@
 
 ## 1. 任务级选项
 
-每条任务有两个任务级选项，上传时由前端指定，随任务保存（`task.json.options`）：
+上传时用 multipart 提交布尔选项及 `asr_engine`（默认 `funasr`，可选 `moss`），保存至 `task.json.options`。
 
-| 键 | 取值 | 默认 | 说明 |
+| 效果 | 预处理 | 后处理 | 网页默认 |
 |---|---|---|---|
-| `enhance` | `true` / `false` | `profiles.<name>.enhance.enabled` | 预处理（降噪/人声增强）是否执行。`false` 时跳过 `enhance` 阶段，ASR 与切分直接使用 `work/audio_original_16k.wav` |
-| `asr_engine` | `funasr` / `moss` | `funasr` | ASR 方案：`funasr` = VAD+ASR（FunASR `paraformer-zh`+`fsmn-vad`+`ct-punc`+`cam++`，见 01 §7）；`moss` = MOSS-Transcribe-Diarize（本文 §2） |
+| 降噪 + 人声增强 | `pre_enhance` | `post_enhance` | 开 / 开 |
+| 超分 | `pre_sr` | `post_sr` | 关 / 开 |
+| 响度归一 | `pre_loudness` | `post_loudness` | 关 / 开 |
 
-- 生效规则：`effective_enhance = options.enhance && profile.enhance.enabled`（profile 关闭增强时无论选项如何都不执行）。
+- 前端把已选预处理的对应后处理勾选并锁定。后端逐项取逻辑或保存后处理有效值。首轮与手动识别用整轨预处理结果，切片只执行后处理勾选且整轨未执行的步骤。上传兼容 `enhance` 作为 `pre_enhance` 的别名，均省略时按 profile 默认。旧任务按原开关解释。
+- MOSS 未识别片段的固定补跑独立于两组开关，详见 §2.7。
 - 选项只影响新任务；任务创建后不可修改（重试/续跑沿用创建时的选项）。
 - 两种 ASR 方案输出同一份 `work/asr_raw.json` 结构与同一套 `segments` 契约（`start_ms/end_ms/speaker_id/text/confidence`），下游 contiguity / split / finalize / 编辑 / 重处理 / 导出全部复用（§2.5）。
 - 阶段产物指纹（`manifest.json`）与 `result.json.pipeline_config` 包含选项（`enhance.enabled` 为生效值、`asr.engine`），选项不同不会错误复用旧阶段产物。
@@ -18,8 +20,7 @@
 
 ### 2.1 输入
 
-- ASR 输入音频：有效增强开启时用 `work/audio_enhanced.wav`，否则 `work/audio_original_16k.wav`；统一转成 16 kHz 单声道 PCM（`work/moss/audio_moss_16k.wav`）。MOSS 接收 16 kHz 单声道 WAV。
-- 增强勾选时使用降噪后音频，未勾选时使用原始音频。
+- 整轨按降噪增强、超分、响度归一的顺序执行已选步骤，全关时使用原音。识别用最终音轨的 16 kHz 单声道副本，切片保留整轨处理后的采样率。
 
 ### 2.2 分块
 
@@ -83,6 +84,14 @@ work/moss/
 
 合并后的归一化句子写 `work/asr_raw.json`（与 FunASR 方案同名同结构）。
 
+### 2.7 未判定说话人的片段补识别
+
+- 在连续化后、分配片段 ID 前扫描一次首轮时间轴。仅处理 `speaker_id=null` 且时长至少为 `moss.recovery.min_ms`（默认 500 ms）的片段。首轮 `enhance` 开关只影响整轨增强。
+- 按原始时间从降噪前的 WAV 取样，按管线增强分块和重叠配置处理。按共享配置 `split.speaker_gain` 对各块按峰值放大，目标 `peak_dbfs=-1`，最多增加 `max_gain_db=24` dB，不衰减已超过目标的信号。交给当前 profile 的 ClearerVoice 增强模型去噪，交叉淡化后以 16 kHz 送入 MOSS。
+- 沿用首轮分块和参考音频映射。补识别发现的新说话人加入后续参考池。去掉参考前缀后在片段内连续化，限制在原区间内，再换算到全局毫秒。新空隙不递归处理。
+- 补出的语音从处理后的 WAV 按局部时间切取，继续升采样、响度归一、编码。补跑不继承整轨音频，补出的语音视为已增强，按有效后处理选项执行超分和响度归一。首轮片段按 01 §9 处理。无有效结果、处理异常或超过片段数限制时保留原片段，异常写入任务事件。
+- `work/asr_raw.json` 保留首轮结果。补跑音频、分块、响应和参考音频保存在 `work/moss/recovery/<首轮片段下标>/`。重试复用首轮结果时重新执行补识别与切分。最终时间轴以 `result.json` 为准。
+
 ## 3. vLLM 服务生命周期（moss 引擎）
 
 - 配置 `moss.vllm`：`base_url`（默认 `http://127.0.0.1:8898`）、`served_model_name`（`moss-transcribe-diarize`）、`model_dir`（默认 `data/models/moss-transcribe-diarize`）、`max_model_len: 16384`、`gpu_memory_utilization: 0.55`、`max_num_seqs: 1`、`audio_limit_samples: 160000`（`--limit-mm-per-prompt '{"audio":{"count":1,"length":160000}}'`）、`request_timeout_s: 600`、`startup_timeout_s: 300`；`vllm_bin` 默认 `<sys.prefix>/Scripts/vllm.exe`（Windows）/`<sys.prefix>/bin/vllm`。
@@ -102,7 +111,7 @@ work/moss/
 
 ## 4. 片段重处理（moss 引擎任务）
 
-- 编辑页重处理沿用 01 §10：切原始片段 →（任务选项 `enhance=true` 且说话人片段时增强）→ 识别 → 回写。
+- 编辑页重处理沿用 01 §10：切任务预处理音轨 → 识别 → 依 01 §9 单独处理输出音频 → 回写。
 - ASR 步骤：任务 `asr_engine=moss` 时送 MOSS（单段音频、默认提示词、不带参考音频；vLLM 服务未运行则自动拉起）；返回各段文本按标点/空格拼接作为该片段 `text`，`confidence=null`，`kind` 按文本是否为空判定（有文本 `speech`，空文本 `non_speech`，不产生 `low_confidence`）；沿用原 `speaker_id`（不重跑说话人识别）。
 - 显存：重处理期间不加载 FunASR；升采样 SR 的显存说明同 §3。
 
