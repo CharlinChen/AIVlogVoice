@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import subprocess
 import time
 import uuid
 from typing import Any
@@ -242,7 +243,7 @@ def retry_task(request: Request, task_id: str) -> dict[str, Any]:
 
     with state.manager.lock_for(task_id):
         task = ws.read_task() or {}
-        if task.get("status") not in {"failed", "interrupted"}:
+        if task.get("status") not in {"failed", "interrupted", "cancelled"}:
             raise api_error(409, "invalid_state", f"task status {task.get('status')!r} is not retryable")
         # enqueue FIRST so a full queue leaves the task untouched (still retryable).
         try:
@@ -272,6 +273,21 @@ def retry_task(request: Request, task_id: str) -> dict[str, Any]:
     return {"task_id": task_id, "status": "queued"}
 
 
+@router.post("/tasks/{task_id}/cancel")
+def cancel_task(request: Request, task_id: str) -> dict[str, Any]:
+    state = get_state(request)
+    validate_task_id_or_400(task_id)
+    ws = get_workspace(state, task_id)
+    try:
+        cancelled = state.queue.cancel_main(ws)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.exception("could not stop task %s", task_id)
+        raise api_error(503, "stop_failed", "未能结束任务，请重试") from exc
+    if not cancelled:
+        raise api_error(409, "invalid_state", "任务已结束")
+    return {"task_id": task_id, "status": "cancelled"}
+
+
 @router.get("/tasks/{task_id}/result")
 def get_result(
     request: Request,
@@ -284,8 +300,8 @@ def get_result(
     result = ws.read_result()
     if not isinstance(result, dict):
         task = ws.read_task() or {}
-        if task.get("status") in {"failed", "interrupted"}:
-            raise api_error(404, "result_unavailable", "result not available for failed task")
+        if task.get("status") in {"failed", "interrupted", "cancelled"}:
+            raise api_error(404, "result_unavailable", "result not available for stopped task")
         raise api_error(404, "result_not_ready", "result is not ready yet")
     if include_audio_urls:
         for seg in result.get("segments") or []:

@@ -169,7 +169,8 @@ textarea:focus {
   color: #b91c1c;
 }
 
-.badge.status-interrupted {
+.badge.status-interrupted,
+.badge.status-cancelled {
   background: #fef3c7;
   color: #92400e;
 }

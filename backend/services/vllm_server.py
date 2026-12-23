@@ -266,6 +266,18 @@ class VllmServerManager:
                 pid = self._proc.pid
             elif self._state == STATE_RUNNING:
                 pid = self._last_pid
+            elif self._state == STATE_STOPPED and self._busy["main"]:
+                # The main task runs in a child with its own manager.
+                record = read_json(self.state_file, None)
+                worker_pid = record.get("pid") if isinstance(record, dict) else None
+                if isinstance(worker_pid, int):
+                    return {
+                        "state": STATE_RUNNING if self._health_ok(timeout=0.2) else STATE_STARTING,
+                        "base_url": self.base_url,
+                        "pid": worker_pid,
+                        "model": self.served_model,
+                        "error": None,
+                    }
             return {
                 "state": self._state,
                 "base_url": self.base_url,

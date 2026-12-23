@@ -30,6 +30,10 @@ export function retryTask(taskId: string): Promise<{ task_id: string; status: st
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' })
 }
 
+export function cancelTask(taskId: string): Promise<{ task_id: string; status: 'cancelled' }> {
+  return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' })
+}
+
 export function getResult(taskId: string): Promise<ResultData> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/result`)
 }

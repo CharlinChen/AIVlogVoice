@@ -7,6 +7,7 @@ import type { AsrEngine, MossStatus, PublicConfig, TaskOptions, TaskSummary } fr
 import { errorMessage } from '../api/client'
 import { formatDateTime, formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
 import ProgressBar from '../components/ProgressBar.vue'
+import CancelTaskButton from '../components/CancelTaskButton.vue'
 import UploadDropzone from '../components/UploadDropzone.vue'
 import { usePolling } from '../composables/usePolling'
 
@@ -17,6 +18,7 @@ const loading = ref(true)
 const loadError = ref<string | null>(null)
 const toast = ref<{ text: string; error?: boolean } | null>(null)
 const uploads = ref<{ name: string; percent: number; abort: () => void; status: 'uploading' | 'done' | 'error' | 'aborted'; error?: string }[]>([])
+let taskListRequest = 0
 
 // task-level options (docs/design/06 §1)
 const effects = [
@@ -50,14 +52,20 @@ function showToast(text: string, error = false) {
 }
 
 async function refreshTasks(): Promise<boolean> {
+  const request = ++taskListRequest
   try {
-    tasks.value = await listTasks()
-    loadError.value = null
-    return tasks.value.some((t) => t.status === 'running' || t.status === 'queued')
+    const latest = await listTasks()
+    if (request === taskListRequest) {
+      tasks.value = latest
+      loadError.value = null
+    }
   } catch (err) {
-    loadError.value = errorMessage(err)
-    throw err
+    if (request === taskListRequest) {
+      loadError.value = errorMessage(err)
+      throw err
+    }
   }
+  return tasks.value.some((t) => t.status === 'running' || t.status === 'queued')
 }
 
 const polling = usePolling(refreshTasks, 1000)
@@ -112,6 +120,12 @@ async function onRetry(taskId: string) {
   } catch (err) {
     showToast(errorMessage(err), true)
   }
+}
+
+async function onCancelled() {
+  showToast('任务已强行结束')
+  await refreshTasks().catch(() => {})
+  void refreshMossStatus()
 }
 
 async function onDelete(task: TaskSummary) {
@@ -338,7 +352,9 @@ onMounted(async () => {
             <button v-if="task.status === 'done' || task.status === 'running'" class="primary" @click="openTask(task)">
               {{ task.status === 'done' ? '进入' : '查看进度' }}
             </button>
-            <button v-if="task.status === 'failed' || task.status === 'interrupted'" class="primary" @click="onRetry(task.task_id)">重试</button>
+            <CancelTaskButton v-if="task.status === 'queued' || task.status === 'running'" :task-id="task.task_id"
+              @cancelled="onCancelled" @error="showToast($event, true)" />
+            <button v-if="task.status === 'failed' || task.status === 'interrupted' || task.status === 'cancelled'" class="primary" @click="onRetry(task.task_id)">重试</button>
             <button v-if="task.status !== 'queued' && task.status !== 'running'" class="danger" @click="onDelete(task)">删除</button>
           </div>
         </div>

@@ -35,6 +35,7 @@ export const STATUS_LABEL: Record<string, string> = {
   done: '已完成',
   failed: '失败',
   interrupted: '已中断',
+  cancelled: '已结束',
 }
 
 export const STAGE_LABEL: Record<string, string> = {

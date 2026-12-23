@@ -1,9 +1,11 @@
 """Worker job dispatch: MainJob (full pipeline) and SegmentReprocessJob (per-segment)."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -406,8 +408,6 @@ def commit_rendered_result(
 
 
 def _clone_result(result: dict[str, Any]) -> dict[str, Any]:
-    import json
-
     return json.loads(json.dumps(result, ensure_ascii=False))
 
 
@@ -430,3 +430,13 @@ def _split_state_from_manifest(ws: Workspace) -> dict[str, Any]:
     if (ws.work_dir / "audio_original_16k.wav").is_file():
         state["audio_original_16k"] = "work/audio_original_16k.wav"
     return state
+
+
+if __name__ == "__main__":
+    config = Config(json.load(sys.stdin.buffer))
+    logging.basicConfig(
+        level=getattr(logging, config.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    context = WorkerContext(config, WorkspaceManager(config.workspaces_dir), ModelCache(config))
+    run_main_job(Job(0, 0, JobKind.MAIN, sys.argv[1]), context)

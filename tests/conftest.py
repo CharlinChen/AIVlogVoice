@@ -52,11 +52,16 @@ def client(_fake_env):
     from fastapi.testclient import TestClient
 
     from backend.main import create_app
+    from backend.processor.worker import run_main_job
 
     cfg = _fake_env
     app = create_app(cfg)
+    # Pipeline tests patch individual processing stages in the test process.
     with TestClient(app) as c:
-        yield c
+        task_queue = app.state.aivlog.queue
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(task_queue, "_run_main", lambda job: run_main_job(job, task_queue.ctx))
+            yield c
 
 
 def wait_for_task(client, task_id: str, timeout: float = 60.0) -> dict:
@@ -66,7 +71,7 @@ def wait_for_task(client, task_id: str, timeout: float = 60.0) -> dict:
         r = client.get(f"/api/tasks/{task_id}")
         assert r.status_code == 200, r.text
         last = r.json()
-        if last["status"] in {"done", "failed", "interrupted"}:
+        if last["status"] in {"done", "failed", "interrupted", "cancelled"}:
             return last
         time.sleep(0.1)
     raise AssertionError(f"task {task_id} did not finish in time: {last}")

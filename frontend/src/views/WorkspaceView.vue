@@ -8,6 +8,7 @@ import { formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
 import SegmentRow from '../components/SegmentRow.vue'
 import SpeakerFilter from '../components/SpeakerFilter.vue'
 import ProgressBar from '../components/ProgressBar.vue'
+import CancelTaskButton from '../components/CancelTaskButton.vue'
 import TimelineDialog from '../components/TimelineDialog.vue'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
 import { usePolling } from '../composables/usePolling'
@@ -22,6 +23,7 @@ const loadError = ref<string | null>(null)
 const resultError = ref<string | null>(null)
 const toast = ref<{ text: string; error?: boolean } | null>(null)
 const exporting = ref(false)
+let taskRequest = 0
 const filterSpeaker = ref<string | null | undefined>(undefined)
 const tailDrafts = ref<Record<string, number>>({})
 const timelineDialog = ref<InstanceType<typeof TimelineDialog> | null>(null)
@@ -63,12 +65,16 @@ function showToast(text: string, error = false) {
 }
 
 async function loadTask(): Promise<boolean> {
+  const request = ++taskRequest
   const wasProcessing = hasActiveOps.value
   const previous = task.value
   try {
-    task.value = await getTask(taskId.value)
+    const latest = await getTask(taskId.value)
+    if (request !== taskRequest) return false
+    task.value = latest
     loadError.value = null
   } catch (err) {
+    if (request !== taskRequest) return false
     loadError.value = errorMessage(err)
     throw err
   }
@@ -102,6 +108,11 @@ async function loadResult() {
 const polling = usePolling(loadTask, 1000)
 function stopPolling() {
   polling.stop()
+}
+
+async function onCancelled() {
+  showToast('任务已强行结束')
+  await loadTask().catch(() => {})
 }
 
 const filteredSegments = computed(() => {
@@ -238,6 +249,8 @@ onBeforeUnmount(() => {
         <div class="row">
           <strong>处理中</strong>
           <span class="muted">{{ stageLabel(task.stage) }}</span>
+          <CancelTaskButton :key="task.task_id" :task-id="task.task_id"
+            @cancelled="onCancelled" @error="showToast($event, true)" />
         </div>
         <ProgressBar :percent="task.overall_percent" :status="task.status" :label="`${task.overall_percent.toFixed(0)}% ${task.message || ''}`" />
         <div v-if="polling.paused.value" class="muted">
@@ -245,8 +258,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section v-else-if="task.status === 'failed' || task.status === 'interrupted'" class="card error-banner">
+      <section v-else-if="task.status === 'failed' || task.status === 'interrupted' || task.status === 'cancelled'" class="card error-banner">
         <template v-if="task.status === 'interrupted'">任务因服务重启而中断。</template>
+        <template v-else-if="task.status === 'cancelled'">任务已强行结束。</template>
         <template v-else>处理失败（{{ stageLabel(task.error?.stage) }}）：{{ task.error?.message }}</template>
         <button class="primary" @click="router.push('/')">返回列表重试</button>
       </section>

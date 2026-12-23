@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 SegmentKind = Literal["speech", "low_confidence", "non_speech"]
-TaskStatus = Literal["queued", "running", "done", "failed", "interrupted"]
+TaskStatus = Literal["queued", "running", "done", "failed", "interrupted", "cancelled"]
 OperationStatus = Literal["queued", "running", "done", "failed"]
 SCHEMA_VERSION = 1
 

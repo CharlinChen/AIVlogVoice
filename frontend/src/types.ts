@@ -1,7 +1,7 @@
 // API types matching docs/design/04 (snake_case JSON contract)
 
 export type SegmentKind = 'speech' | 'low_confidence' | 'non_speech'
-export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted'
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'cancelled'
 export type OperationStatus = 'queued' | 'running' | 'done' | 'failed'
 export type TimelineKind = 'speaker_recluster' | 'segment_optimize'
 
