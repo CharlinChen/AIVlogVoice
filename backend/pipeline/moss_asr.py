@@ -342,6 +342,7 @@ def _http_transcribe(
     wav_path: Path,
     *,
     prompt: str | None,
+    response_format: str,
 ) -> dict[str, Any]:
     import requests
 
@@ -349,7 +350,7 @@ def _http_transcribe(
     url = base_url.rstrip("/") + "/v1/audio/transcriptions"
     data: dict[str, str] = {
         "model": str(vllm.get("served_model_name") or "moss-transcribe-diarize"),
-        "response_format": "diarized_json",
+        "response_format": response_format,
         "temperature": "0",
         "max_completion_tokens": str(int(vllm.get("max_completion_tokens", 8192))),
     }
@@ -383,19 +384,20 @@ def transcribe_chunk(
     wav_path: Path,
     *,
     prompt: str | None,
+    response_format: str = "diarized_json",
 ) -> dict[str, Any]:
     """Transcribe one synthesized chunk (real vLLM or deterministic fake in fake mode)."""
     if cfg.fake_models:
-        return {
-            "segments": fake_moss_segments(
-                chunk_audio_ms=int(chunk["end_ms"]) - int(chunk["start_ms"]),
-                chunk_start_ms=int(chunk["start_ms"]),
-                ref_total_ms=int(chunk.get("ref_total_ms", 0)),
-                ref_count=int(chunk.get("ref_count", 0)),
-            ),
-            "text": "",
-        }
-    return _http_transcribe(cfg, base_url, wav_path, prompt=prompt)
+        segments = fake_moss_segments(
+            chunk_audio_ms=int(chunk["end_ms"]) - int(chunk["start_ms"]),
+            chunk_start_ms=int(chunk["start_ms"]),
+            ref_total_ms=int(chunk.get("ref_total_ms", 0)),
+            ref_count=int(chunk.get("ref_count", 0)),
+        )
+        if response_format == "json":
+            return {"text": join_segment_texts([segment["text"] for segment in segments])}
+        return {"segments": segments, "text": ""}
+    return _http_transcribe(cfg, base_url, wav_path, prompt=prompt, response_format=response_format)
 
 
 # ---------------------------------------------------------------- main stage
@@ -908,41 +910,41 @@ def join_segment_texts(texts: list[str]) -> str:
 
 
 def transcribe_clip_moss(cfg: Config, wav_16k: Path, *, duration_ms: int | None = None) -> dict[str, Any]:
-    """Transcribe a clip without speaker references, chunking long merged clips."""
+    """Return plain transcript text for an interval whose boundaries are already known."""
     if duration_ms is None:
         info = sf.info(str(wav_16k))
         duration_ms = int(round(info.frames / float(info.samplerate) * 1000.0))
     moss = _moss_cfg(cfg)
     budget = max(1, min(DEFAULT_CHUNK_MS, int(moss.get("chunk_ms", DEFAULT_CHUNK_MS))))
-    overlap = max(0, min(int(moss.get("overlap_ms", DEFAULT_OVERLAP_MS)), budget // 4))
-    # The planner can absorb a final tail of up to one overlap.
-    chunks = plan_chunks(duration_ms, budget - overlap, overlap) if duration_ms > budget else [
-        {"index": 0, "start_ms": 0, "end_ms": int(duration_ms)}
-    ]
-    for chunk in chunks:
-        chunk.update(ref_total_ms=0, ref_count=0)
-    if cfg.fake_models:
-        base_url = "fake://moss"
-    else:
+    # Plain text has no timestamps for assigning text in an overlap window.
+    chunks = plan_chunks(duration_ms, budget, 0)
+    base_url = "fake://moss"
+    if chunks and not cfg.fake_models:
         try:
             base_url = get_vllm_manager(cfg).ensure_running()
         except MossServerError as exc:
             raise PipelineError("reprocess", f"moss_start_failed: {exc}") from exc
+
+    def transcribe(chunk: dict[str, int], audio: Path) -> str:
+        payload = transcribe_chunk(
+            cfg, base_url, chunk, audio, prompt="请将音频中的语音转写为文本，只输出转写文本。",
+            response_format="json",
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+            raise PipelineError("asr", "moss_parse_failed: response is missing transcript text")
+        return payload["text"].strip()
+
+    texts = []
     if len(chunks) == 1:
-        response = transcribe_chunk(cfg, base_url, chunks[0], wav_16k, prompt=None)
-        segments = parse_moss_response(response)
-    else:
-        per_chunk = []
+        texts.append(transcribe(chunks[0], wav_16k))
+    elif chunks:
         with tempfile.TemporaryDirectory(prefix="moss-clip-", dir=wav_16k.parent) as tmp:
             cut = Path(tmp) / "chunk.wav"
             for chunk in chunks:
                 _write_chunk_wav(cut, wav_16k, prefix=np.empty(0, dtype=np.float32),
                                  start_ms=chunk["start_ms"], end_ms=chunk["end_ms"])
-                response = transcribe_chunk(cfg, base_url, chunk, cut, prompt=None)
-                per_chunk.append(convert_chunk_segments(parse_moss_response(response), {},
-                                                        chunk_start_ms=chunk["start_ms"], ref_total_ms=0))
-        segments = merge_chunk_segments(chunks, per_chunk)
-    text = join_segment_texts([s["text"] for s in segments])
+                texts.append(transcribe(chunk, cut))
+    text = join_segment_texts(texts)
     return {
         "text": text,
         "confidence": None,

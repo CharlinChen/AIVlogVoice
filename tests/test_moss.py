@@ -348,17 +348,17 @@ def test_moss_gap_recovery(client, sample_wav, monkeypatch):
         cuts.append((args[4].name, kwargs["start_ms"], kwargs["end_ms"]))
         return process(*args, **kwargs)
 
-    def transcribe(cfg, url, chunk, wav, *, prompt):
+    def transcribe(cfg, url, chunk, wav, *, prompt, response_format="diarized_json"):
+        if response_format == "json":
+            # Manual ASR still receives the unboosted clip when preprocessing is off.
+            assert .1 < np.abs(sf.read(wav)[0]).max() < .31
+            return {"text": "manual"}
         calls.append((chunk["end_ms"], chunk["ref_count"]))
         if len(calls) == 1:
             return {"segments": [
                 {"start": .499, "end": 1, "speaker": "S01", "text": "first"},
                 {"start": 1.5, "end": 6, "speaker": "S01", "text": "second"},
             ]}
-        if len(calls) == 3:
-            # Manual ASR still receives the unboosted clip when preprocessing is off.
-            assert .1 < np.abs(sf.read(wav)[0]).max() < .31
-            return {"segments": [{"start": 0, "end": .501, "speaker": "S01", "text": "manual"}]}
         t = chunk["ref_total_ms"] / 1000
         body = sf.read(wav)[0][int(t * 16000):]
         assert .8 < np.abs(body[:8000]).max() < 1

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import shutil
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import requests
 import soundfile as sf
 
 from backend.pipeline import ffmpeg_utils
@@ -201,20 +203,35 @@ def test_unknown_speech_is_not_a_blank(silence_kind):
     assert plan_optimized_segments(segments) == (segments, [])
 
 
-def test_moss_reprocess_chunks_long_merged_clip(_fake_env, sample_wav, monkeypatch):
+@pytest.mark.parametrize(
+    ("budget_ms", "chunks_ms", "transcripts", "expected"),
+    [
+        (8000, [8000], ["纯文本"], ("纯文本", "speech")),
+        (8000, [8000], ["  "], ("", "non_speech")),
+        (3000, [3000, 3000, 2000], ["one", "two", "three"], ("one two three", "speech")),
+    ],
+)
+def test_moss_reprocess_plain_transcript(
+    _fake_env, sample_wav, monkeypatch, budget_ms, chunks_ms, transcripts, expected,
+):
     from backend.pipeline import moss_asr
 
-    monkeypatch.setattr(moss_asr, "DEFAULT_CHUNK_MS", 3000)
-    calls = []
+    monkeypatch.setenv("AIVLOG_FAKE_MODELS", "0")
+    monkeypatch.setattr(moss_asr, "DEFAULT_CHUNK_MS", budget_ms)
+    monkeypatch.setattr(moss_asr, "get_vllm_manager", lambda cfg: SimpleNamespace(
+        ensure_running=lambda: "http://moss.test",
+    ))
+    received_frames = []
 
-    def transcribe(cfg, base_url, chunk, wav_path, *, prompt):
-        duration = chunk["end_ms"] - chunk["start_ms"]
-        assert duration <= 3000
-        assert sf.info(wav_path).frames == duration * 16
-        calls.append(chunk["index"])
-        return {"segments": [{"start": 0.8, "end": 1.0, "speaker": "S01", "text": str(chunk["index"])}]}
+    def post(url, *, data, files, timeout):
+        assert url == "http://moss.test/v1/audio/transcriptions"
+        assert data["response_format"] == "json"
+        assert "只输出转写文本" in data["prompt"]
+        transcript = transcripts[len(received_frames)]
+        received_frames.append(sf.info(files["file"][1]).frames)
+        return SimpleNamespace(status_code=200, json=lambda: {"text": transcript})
 
-    monkeypatch.setattr(moss_asr, "transcribe_chunk", transcribe)
+    monkeypatch.setattr(requests, "post", post)
     result = moss_asr.transcribe_clip_moss(_fake_env, sample_wav)
-    assert len(calls) > 1
-    assert result["text"] == " ".join(map(str, calls))
+    assert received_frames == [ms * 16 for ms in chunks_ms]
+    assert result == {"text": expected[0], "kind": expected[1], "confidence": None}

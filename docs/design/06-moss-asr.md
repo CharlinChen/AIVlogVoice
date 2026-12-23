@@ -113,7 +113,7 @@ work/moss/
 ## 4. 用 MOSS 重处理片段
 
 - 编辑页按 01 §10 从原始录音重新切片并执行所选处理。ASR 方案默认继承任务设置，可针对本次重处理选择 MOSS。
-- MOSS 一次识别一个片段，使用默认提示词。vLLM 服务按需启动。返回文本按标点和空格拼接，`confidence=null`，有文本时 `kind=speech`，空文本时 `kind=non_speech`。沿用片段的 `speaker_id`。
+- 编辑重处理与分段优化的 MOSS 识别向 vLLM 请求 `response_format=json`，提示模型只输出转写文本，读取响应的 `text`。超过分块上限的片段按连续、无重叠区间切块，按顺序拼接文本。`confidence=null`，有文本时 `kind=speech`，空文本时 `kind=non_speech`。片段边界由编辑或优化操作确定，沿用片段的 `speaker_id`。
 - 显存：重处理期间不加载 FunASR；升采样 SR 的显存说明同 §3。
 
 ## 5. 失败与重试
