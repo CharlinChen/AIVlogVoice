@@ -13,6 +13,11 @@ from backend.config import Config
 logger = logging.getLogger(__name__)
 
 
+def float_wav_format(frames: int) -> str:
+    """Select an RF64 container when a mono float WAV could outgrow RIFF."""
+    return "RF64" if frames * 4 + 4096 >= 2**32 else "WAV"
+
+
 class FfmpegError(RuntimeError):
     def __init__(self, message: str, *, returncode: int = 1, stderr: str = ""):
         super().__init__(message)
@@ -120,7 +125,9 @@ def to_wav_mono(cfg: Config, src: Path, dst: Path, *, sample_rate: int, channels
             "-ar",
             str(sample_rate),
             "-c:a",
-            "pcm_s16le",
+            "pcm_f32le",
+            "-rf64",
+            "auto",
             str(tmp),
         ],
         timeout=3600,
@@ -136,10 +143,9 @@ def cut_wav(
     start_ms: int,
     end_ms: int,
     sample_rate: int | None = None,
-    channels: int = 1,
+    channels: int | None = 1,
 ) -> None:
-    """Cut [start_ms, end_ms) from src into a PCM WAV, sample-accurate via filter atrim."""
-    duration_ms = max(1, end_ms - start_ms)
+    """Cut [start_ms, end_ms) into a float WAV, sample-accurate via atrim."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".tmp" + dst.suffix)
     start_s = start_ms / 1000.0
@@ -148,7 +154,9 @@ def cut_wav(
     args: list[str] = ["-y", "-i", str(src), "-vn", "-map", "0:a:0"]
     if sample_rate:
         args += ["-ar", str(sample_rate)]
-    args += ["-ac", str(channels), "-af", ",".join(filters), "-c:a", "pcm_s16le", str(tmp)]
+    if channels is not None:
+        args += ["-ac", str(channels)]
+    args += ["-af", ",".join(filters), "-c:a", "pcm_f32le", "-rf64", "auto", str(tmp)]
     run_ffmpeg(cfg, args, timeout=600)
     if not tmp.is_file() or tmp.stat().st_size == 0:
         raise FfmpegError(f"failed to cut segment [{start_ms}, {end_ms}) from {src.name}")
@@ -176,6 +184,8 @@ def encode_mp3(cfg: Config, wav: Path, dst: Path, *, sample_rate: int | None = N
             "1",
             "-ar",
             str(sr),
+            "-af",
+            f"aformat=channel_layouts=mono,aresample={sr},alimiter=limit=1:level=false:latency=true",
             "-c:a",
             codec,
             "-q:a",
@@ -223,13 +233,13 @@ def _parse_float(token: str) -> float | None:
 
 
 def apply_gain_limiter(cfg: Config, src_wav: Path, dst_wav: Path, *, gain_db: float, limit_linear: float) -> None:
-    """Apply gain then limiter to a WAV (re-encoded PCM s16le)."""
+    """Apply gain and a limiter, retaining float WAV precision."""
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_wav.with_name(dst_wav.stem + ".tmp" + dst_wav.suffix)
     aff = f"volume={gain_db:.3f}dB,alimiter=limit={limit_linear:.4f}:level=false:latency=true"
     run_ffmpeg(
         cfg,
-        ["-y", "-i", str(src_wav), "-vn", "-af", aff, "-c:a", "pcm_s16le", str(tmp)],
+        ["-y", "-i", str(src_wav), "-vn", "-af", aff, "-c:a", "pcm_f32le", "-rf64", "auto", str(tmp)],
         timeout=300,
     )
     tmp.replace(dst_wav)

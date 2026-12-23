@@ -18,7 +18,8 @@ from backend.api.deps import (
     get_workspace,
     sanitize_upload_filename,
 )
-from backend.pipeline.options import InvalidOption, parse_upload_options
+from backend.pipeline.options import DEFAULT_ENHANCE_MODEL, ENHANCE_MODEL_SAMPLE_RATES, InvalidOption, parse_upload_options
+from backend.pipeline.reprocess import segment_enhance_defaults
 from backend.services.export import export_task
 from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
@@ -97,6 +98,7 @@ async def upload_task(
     request: Request,
     file: UploadFile = File(...),
     enhance: str | None = Form(default=None),
+    enhance_model: str | None = Form(default=None),
     pre_enhance: str | None = Form(default=None),
     pre_sr: str | None = Form(default=None),
     pre_loudness: str | None = Form(default=None),
@@ -107,10 +109,14 @@ async def upload_task(
 ) -> dict[str, Any]:
     state = get_state(request)
     cfg = state.cfg
+    profile = cfg.profile()
     # task-level options (docs/design/06 §1)
     try:
         options = parse_upload_options(
-            cfg.profile(), enhance_raw=enhance, asr_engine_raw=asr_engine,
+            profile, enhance_raw=enhance, asr_engine_raw=asr_engine,
+            enhance_model_raw=enhance_model if enhance_model is not None else (
+                profile["enhance"].get("model") or DEFAULT_ENHANCE_MODEL
+            ),
             processing={
                 "pre_enhance": pre_enhance, "pre_sr": pre_sr, "pre_loudness": pre_loudness,
                 "post_enhance": post_enhance, "post_sr": post_sr, "post_loudness": post_loudness,
@@ -320,6 +326,10 @@ def get_public_config(request: Request) -> dict[str, Any]:
     data = state.cfg.public_config()
     data["processing_options"] = True
     data["segment_reprocess_options"] = True
+    data["segment_enhancement"] = {
+        "models": list(ENHANCE_MODEL_SAMPLE_RATES),
+        "defaults": segment_enhance_defaults(),
+    }
     ok, reason = moss_available(state.cfg)
     data["moss"] = {
         "available": ok,

@@ -23,7 +23,9 @@ from backend.pipeline import (
     splitter,
 )
 from backend.pipeline.errors import PipelineError
-from backend.pipeline.options import effective_enhance, prepared_source, resolve_task_options
+from backend.pipeline.options import (
+    DEFAULT_ENHANCE_MODEL, apply_task_enhance_model, effective_enhance, prepared_source, resolve_task_options,
+)
 from backend.models.schemas import SCHEMA_VERSION
 from backend.pipeline.models import ModelCache
 from backend.services.progress import ProgressReporter
@@ -76,7 +78,7 @@ def _profile_snapshot(
             "model": enh.get("model"),
         },
         "processing": {k: v for k, v in options.items() if k.startswith(("pre_", "post_"))},
-        "speaker_output": {"enabled": options.get("post_enhance", True), "model": enh.get("model") or "FRCRN_SE_16K"},
+        "speaker_output": {"enabled": options.get("post_enhance", True), "model": enh.get("model") or DEFAULT_ENHANCE_MODEL},
         "sr": {
             "enabled": bool(sr.get("enabled")),
             "model": sr.get("model"),
@@ -110,6 +112,7 @@ def _stage_fp(
 ) -> str:
     base = {
         "stage": stage,
+        "intermediate_wav": "float32",
         "enhance": profile["enhance"],
         "sr": profile["sr"],
         "asr": profile["asr"],
@@ -160,6 +163,7 @@ def run_main_pipeline(
     profile = cfg.profile()
     task = ws.read_task() or {}
     options = resolve_task_options(task, profile)
+    apply_task_enhance_model(profile, options, ws.read_result() if "enhance_model" not in options else None)
     if "pre_enhance" in options:
         profile["enhance"]["enabled"] = options["pre_enhance"]
         profile["sr"]["enabled"] = options["post_sr"]
@@ -357,7 +361,7 @@ def _run_enhance_stage(
     if allow_resume and manifest_done(ws, "enhance", fp, ["work/audio_enhanced.wav"]):
         progress.start_stage("enhance")
         state["audio_enhanced"] = "work/audio_enhanced.wav"
-        state["enhance_sample_rate"] = enhance_stage.enhance_sample_rate(str(enh.get("model") or "FRCRN_SE_16K"))
+        state["enhance_sample_rate"] = enhance_stage.enhance_sample_rate(str(enh.get("model") or DEFAULT_ENHANCE_MODEL))
         progress.update(1.0, "复用已完成的增强结果")
         progress.finish_stage("enhance")
         return

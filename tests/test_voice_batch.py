@@ -63,7 +63,9 @@ def test_split_batch_and_resume(_fake_env, tmp_path, sample_wav, monkeypatch):
             for key in ("enhance", "sr", "loudness")}
     segments = [dict(segment_id=f"seg_{i:04}", start_ms=i * 1000, end_ms=(i+1) * 1000,
                      kind="speech", speaker_id="speaker_0") for i in range(8)]
-    state = dict(segments=segments, options=opts, profile=cfg.profile(), models=object(),
+    profile = cfg.profile()
+    profile["enhance"]["model"] = "FRCRN_SE_16K"
+    state = dict(segments=segments, options=opts, profile=profile, models=object(),
                  audio_original_16k="work/source.wav", timings={}, resume_split=True,
                  split_fingerprint="test")
     monkeypatch.setattr(type(cfg), "fake_models", property(lambda self: False))

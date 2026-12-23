@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import soundfile as sf
 
 from backend.config import Config
@@ -19,7 +20,7 @@ from backend.pipeline import (
     super_resolution,
 )
 from backend.pipeline.errors import PipelineError
-from backend.pipeline.options import remaining_steps
+from backend.pipeline.options import DEFAULT_ENHANCE_MODEL, InvalidOption, parse_enhance_model, remaining_steps
 from backend.services.workspace import Workspace, WorkspaceError
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,37 @@ TAIL_STEP_MS = 100
 
 
 # ---------------------------------------------------------------- reprocess
+
+
+def segment_enhance_defaults() -> dict[str, Any]:
+    return {
+        "model": DEFAULT_ENHANCE_MODEL,
+        "chunk_ms": 30000,
+        "overlap_ms": 1000,
+        "max_gain_db": 0,
+        "peak_dbfs": -1,
+    }
+
+
+def parse_segment_enhance(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise InvalidOption("降噪设置必须为对象。")
+    defaults = segment_enhance_defaults()
+    model = parse_enhance_model(raw.get("model", defaults["model"]))
+    chunk_ms = raw.get("chunk_ms", defaults["chunk_ms"])
+    if type(chunk_ms) is not int or not 1000 <= chunk_ms <= 60000:
+        raise InvalidOption("降噪分块长度须为 1000～60000 毫秒的整数。")
+    overlap_ms = raw.get("overlap_ms", min(defaults["overlap_ms"], chunk_ms // 2))
+    if type(overlap_ms) is not int or not 0 <= overlap_ms <= chunk_ms // 2:
+        raise InvalidOption("降噪重叠长度须为整数，且不能超过分块长度的一半。")
+    max_gain_db = raw.get("max_gain_db", defaults["max_gain_db"])
+    if type(max_gain_db) not in (float, int) or not 0 <= max_gain_db <= 24:
+        raise InvalidOption("降噪前最大增益须在 0～24 dB 之间。")
+    peak_dbfs = raw.get("peak_dbfs", defaults["peak_dbfs"])
+    if type(peak_dbfs) not in (float, int) or not -60 <= peak_dbfs <= 0:
+        raise InvalidOption("放大目标峰值须在 −60～0 dBFS 之间。")
+    return {"model": model, "chunk_ms": chunk_ms, "overlap_ms": overlap_ms,
+            "max_gain_db": max_gain_db, "peak_dbfs": peak_dbfs}
 
 
 def validate_reprocess_bounds(
@@ -73,17 +105,55 @@ def validate_tail_extension(
         raise WorkspaceError("相邻无语音片段已变化或时长不足，请刷新后重试。", 409, "tail_extension_unavailable")
 
 
+def _enhance_clip_chunks(
+    cfg: Config, models: Any, source: Path, output: Path, settings: dict[str, Any], duration_ms: int,
+) -> None:
+    samples, rate = sf.read(source, dtype="float32")
+    samples, _ = offsets.align_audio_length(samples, duration_ms * rate // 1000, stage="clip enhancement input")
+    samples = enhance_stage.boost_samples(samples, cfg, options=settings)
+    chunk_ms, overlap_ms = settings["chunk_ms"], settings["overlap_ms"]
+    windows = offsets.iter_chunks(duration_ms, chunk_ms, overlap_ms)
+    chunk_input, chunk_output = output.parent / "enhance_chunk_input.wav", output.parent / "enhance_chunk_output.wav"
+    model = settings["model"]
+    chunks: list[np.ndarray] = []
+    for window in windows:
+        first, last = window.start_ms * rate // 1000, window.end_ms * rate // 1000
+        context_first = first
+        if model != "FRCRN_SE_16K" and last - first < rate:
+            # MossFormer models need a full analysis window even for short remainders.
+            context_first = max(0, last - rate)
+        chunk = samples[context_first:last]
+        if not np.any(chunk):
+            chunks.append(samples[first:last])
+            continue
+        if model != "FRCRN_SE_16K" and chunk.size < rate:
+            chunk = np.pad(chunk, (0, rate - chunk.size))
+        sf.write(chunk_input, chunk, rate, subtype="FLOAT")
+        enhance_stage.enhance_file(cfg, models, chunk_input, chunk_output, model_name=model)
+        data, output_rate = sf.read(chunk_output, dtype="float32")
+        if output_rate != rate or data.ndim != 1 or not data.size or not np.isfinite(data).all():
+            raise ValueError("invalid enhanced clip chunk")
+        aligned, _ = offsets.align_audio_length(data, len(chunk), stage="clip enhancement")
+        chunks.append(aligned[first - context_first:last - context_first])
+    merged = offsets.merge_audio_chunks(chunks, windows, sr=rate, chunk_ms=chunk_ms, overlap_ms=overlap_ms)
+    sf.write(output, merged, rate, subtype="FLOAT")
+
+
 def _apply_clip_effects(
     cfg: Config, profile: dict[str, Any], models: Any, source: Path,
     steps: dict[str, bool], folder: Path,
+    *, duration_ms: int, enhancement: dict[str, Any] | None,
 ) -> tuple[Path, dict[str, Any] | None]:
     folder.mkdir(exist_ok=True)
     current = source
     if steps["enhance"]:
-        model = str(profile["enhance"].get("model") or "FRCRN_SE_16K")
+        model = enhancement["model"] if enhancement else str(profile["enhance"].get("model") or DEFAULT_ENHANCE_MODEL)
         model_input, enhanced = folder / "enhance_input.wav", folder / "enhanced.wav"
         ffmpeg_utils.to_wav_mono(cfg, current, model_input, sample_rate=enhance_stage.enhance_sample_rate(model))
-        enhance_stage.enhance_file(cfg, models, model_input, enhanced, model_name=model)
+        if enhancement:
+            _enhance_clip_chunks(cfg, models, model_input, enhanced, enhancement, duration_ms)
+        else:
+            enhance_stage.enhance_file(cfg, models, model_input, enhanced, model_name=model)
         current = enhanced
     if steps["sr"]:
         sr = profile["sr"]
@@ -111,7 +181,7 @@ def _align_clip(source: Path, target: Path, duration_ms: int) -> Path:
         return source
     samples, rate = sf.read(source, dtype="float32")
     samples, _ = offsets.align_audio_length(samples, expected, stage="segment reprocess")
-    sf.write(target, samples, rate)
+    sf.write(target, samples, rate, subtype="FLOAT")
     return target
 
 
@@ -160,6 +230,7 @@ def reprocess_segment_clip(
             cfg, profile, models, raw_orig,
             {name: processing[f"pre_{name}"] for name in ("enhance", "sr", "loudness")},
             temp_root / "pre",
+            duration_ms=duration_ms, enhancement=processing.get("enhancement"),
         )
         current = _align_clip(current, temp_root / "pre_aligned.wav", duration_ms)
     else:
@@ -169,7 +240,7 @@ def reprocess_segment_clip(
         current = wav16
     if processing is None and enhance and enh_cfg.get("enabled"):
         _p(0.2, "降噪增强")
-        model_name = str(enh_cfg.get("model") or "FRCRN_SE_16K")
+        model_name = str(enh_cfg.get("model") or DEFAULT_ENHANCE_MODEL)
         out_sr = enhance_stage.enhance_sample_rate(model_name)
         if out_sr == 48000:
             wav48 = temp_root / "clip_48k.wav"
@@ -255,7 +326,10 @@ def reprocess_segment_clip(
         steps = remaining_steps(processing)
         assert steps is not None
         _p(0.85, "片段后处理")
-        current, post_stats = _apply_clip_effects(cfg, profile, models, current, steps, temp_root / "post")
+        current, post_stats = _apply_clip_effects(
+            cfg, profile, models, current, steps, temp_root / "post",
+            duration_ms=duration_ms, enhancement=processing.get("enhancement"),
+        )
         current = _align_clip(current, temp_root / "post_aligned.wav", duration_ms)
         return {
             "text": text, "confidence": confidence, "kind": kind, "processed_wav": current,

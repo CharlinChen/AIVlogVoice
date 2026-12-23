@@ -22,6 +22,7 @@ export interface Segment {
   updated_at: number
   edited_at?: number | null
   reprocessed_at?: number | null
+  reprocess_options?: SegmentReprocessOptions
   speakers?: Speaker[]
 }
 
@@ -82,6 +83,7 @@ export interface TaskSummary {
 
 export interface TaskOptions {
   enhance?: boolean
+  enhance_model?: string
   pre_enhance?: boolean
   pre_sr?: boolean
   pre_loudness?: boolean
@@ -89,6 +91,18 @@ export interface TaskOptions {
   post_sr?: boolean
   post_loudness?: boolean
   asr_engine?: AsrEngine
+}
+
+export interface SegmentEnhancement {
+  model: string
+  chunk_ms: number
+  overlap_ms: number
+  max_gain_db: number
+  peak_dbfs: number
+}
+
+export interface SegmentReprocessOptions extends TaskOptions {
+  enhancement?: SegmentEnhancement
 }
 
 export type AsrEngine = 'funasr' | 'moss'
@@ -152,6 +166,7 @@ export interface ExportMeta {
 export interface PublicConfig {
   processing_options?: boolean
   segment_reprocess_options?: boolean
+  segment_enhancement?: { models: string[]; defaults: SegmentEnhancement }
   model_profile: string
   profiles: string[]
   profile: {

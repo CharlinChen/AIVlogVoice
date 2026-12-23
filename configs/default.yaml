@@ -1,6 +1,6 @@
 server:
   host: 127.0.0.1               # uvicorn 启动参数；应用内不读取
-  port: 8000                    # uvicorn 启动参数；应用内不读取
+  port: 28736                   # uvicorn 启动参数；应用内不读取
   max_upload_mb: 8192
   disk_min_free_gb: 20
 
@@ -21,7 +21,7 @@ profiles:
   default:
     enhance:
       enabled: true
-      model: FRCRN_SE_16K
+      model: MossFormerGAN_SE_16K
     sr:
       enabled: true
       model: MossFormer2_SR_48K

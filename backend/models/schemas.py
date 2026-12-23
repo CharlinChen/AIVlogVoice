@@ -28,6 +28,7 @@ class Segment(BaseModel):
     updated_at: float = 0.0
     edited_at: Optional[float] = None
     reprocessed_at: Optional[float] = None
+    reprocess_options: Optional[dict[str, Any]] = None
     # API-only field, never persisted to result.json
     audio_url: Optional[str] = None
 

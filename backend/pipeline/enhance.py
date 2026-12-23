@@ -11,21 +11,15 @@ import soundfile as sf
 
 from backend.config import Config
 from backend.pipeline import ffmpeg_utils, offsets
-from backend.pipeline.models import ModelCache, ModelLoadError
+from backend.pipeline.models import ModelCache, ModelLoadError, process_clearvoice_file
+from backend.pipeline.options import DEFAULT_ENHANCE_MODEL, ENHANCE_MODEL_SAMPLE_RATES
 from backend.services.progress import ProgressReporter
 from backend.services.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
-MODEL_SAMPLE_RATE = {
-    "FRCRN_SE_16K": 16000,
-    "MossFormer2_SE_48K": 48000,
-    "MossFormerGAN_SE_16K": 16000,
-}
-
-
 def enhance_sample_rate(model_name: str) -> int:
-    return MODEL_SAMPLE_RATE.get(model_name, 16000)
+    return ENHANCE_MODEL_SAMPLE_RATES.get(model_name, 16000)
 
 
 def enhance_file(
@@ -47,9 +41,12 @@ def enhance_file(
     out_tmp = dst_wav.with_name(dst_wav.stem + ".cv" + dst_wav.suffix)
     if out_tmp.exists():
         out_tmp.unlink()
+
+    def run_and_write() -> None:
+        process_clearvoice_file(cv, src_wav, out_tmp, fake=cfg.fake_models, normalize=model_name == "FRCRN_SE_16K")
+
     try:
-        result = cv(input_path=str(src_wav), online_write=False)
-        cv.write(result, output_path=str(out_tmp))
+        run_and_write()
     except Exception as exc:  # noqa: BLE001
         if cfg.fake_models:
             raise
@@ -57,8 +54,7 @@ def enhance_file(
         try:
             if out_tmp.exists():
                 out_tmp.unlink()
-            result = cv(input_path=str(src_wav), online_write=False)
-            cv.write(result, output_path=str(out_tmp))
+            run_and_write()
         except Exception as exc2:  # noqa: BLE001
             raise RuntimeError(f"enhance failed on {src_wav.name}: {exc2}") from exc2
     if not out_tmp.is_file() or out_tmp.stat().st_size == 0:
@@ -69,8 +65,9 @@ def enhance_file(
     return {"sample_rate": out_sr}
 
 
-def boost_samples(samples, cfg):
-    options = cfg.split.get("speaker_gain") or cfg.moss.get("recovery", {})
+def boost_samples(samples, cfg, *, options=None):
+    if options is None:
+        options = cfg.split.get("speaker_gain") or cfg.moss.get("recovery", {})
     ceiling = 10 ** (min(0, options.get("peak_dbfs", -1)) / 20)
     limit = 10 ** (max(0, options.get("max_gain_db", 24)) / 20)
     peak = float(np.max(np.abs(samples)))
@@ -82,7 +79,7 @@ def enhance_speaker_interval(
     start_ms: int, end_ms: int, folder: Path, *, source: Path | None = None,
 ) -> Path:
     """Boost and enhance the selected mono samples once, returning a local 16 kHz WAV."""
-    model = str(profile["enhance"].get("model") or "FRCRN_SE_16K")
+    model = str(profile["enhance"].get("model") or DEFAULT_ENHANCE_MODEL)
     sr = enhance_sample_rate(model)
     original = source or ws.work_dir / f"audio_original_{sr // 1000}k.wav"
     if not original.is_file():
@@ -99,12 +96,13 @@ def enhance_speaker_interval(
                                   cfg.pipeline.get("overlap_ms", 1000))
     # Keep only the overlap in memory, even for a whole recording without speech.
     tail = np.empty(0, dtype=np.float32)
-    with sf.SoundFile(original) as src, sf.SoundFile(clean, "w", sr, 1, subtype="PCM_16") as dst:
+    wav_format = ffmpeg_utils.float_wav_format(duration * sr // 1000)
+    with sf.SoundFile(original) as src, sf.SoundFile(clean, "w", sr, 1, subtype="FLOAT", format=wav_format) as dst:
         for i, win in enumerate(windows):
             src.seek(origin + win.start_ms * sr // 1000)
             count = (win.end_ms - win.start_ms) * sr // 1000
             samples = src.read(count, dtype="float32")
-            sf.write(boosted, boost_samples(samples, cfg), sr)
+            sf.write(boosted, boost_samples(samples, cfg), sr, subtype="FLOAT")
             enhanced = folder / "enhanced.wav"
             enhance_file(cfg, models, boosted, enhanced, model_name=model)
             data, rate = sf.read(enhanced, dtype="float32")
@@ -128,7 +126,7 @@ def run_enhance(ws: Workspace, progress: ProgressReporter, cfg: Config, state: d
     """Create work/audio_enhanced.wav (model output sample rate) from 16k/48k source."""
     profile = state["profile"]
     enh = profile["enhance"]
-    model_name = str(enh.get("model") or "FRCRN_SE_16K")
+    model_name = str(enh.get("model") or DEFAULT_ENHANCE_MODEL)
     out_sr = enhance_sample_rate(model_name)
     src_wav = ws.resolve_existing(
         state.get("audio_original_48k") if out_sr == 48000 and state.get("audio_original_48k")
@@ -178,7 +176,7 @@ def run_enhance(ws: Workspace, progress: ProgressReporter, cfg: Config, state: d
     if mismatch:
         state["enhance_length_mismatch"] = True
         ws.append_task_event("enhance", "length_mismatch", f"aligned to {expected} samples")
-    sf.write(str(dst_wav), aligned, out_sr, subtype="PCM_16")
+    sf.write(dst_wav, aligned, out_sr, subtype="FLOAT", format=ffmpeg_utils.float_wav_format(expected))
     # cleanup chunk temp dir
     try:
         for p in tmp_dir.iterdir():

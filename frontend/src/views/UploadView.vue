@@ -26,10 +26,12 @@ const effects = [
 ] as const
 const pre = reactive({ enhance: true, sr: false, loudness: false })
 const post = reactive({ enhance: true, sr: true, loudness: true })
+const enhanceModel = ref('')
 
 function processingOptions(): TaskOptions {
   if (config.value && !config.value.processing_options) return { enhance: pre.enhance, asr_engine: asrEngine.value }
   const options: TaskOptions = { asr_engine: asrEngine.value }
+  if (enhanceModel.value) options.enhance_model = enhanceModel.value
   for (const { key } of effects) {
     options[`pre_${key}`] = pre[key]
     options[`post_${key}`] = pre[key] || post[key]
@@ -186,6 +188,13 @@ function mossStateLabel(s: MossStatus | null): string {
 onMounted(async () => {
   try {
     config.value = await getPublicConfig()
+    const modelConfig = config.value.segment_enhancement
+    const configured = config.value.profile.enhance.model
+    if (modelConfig) {
+      enhanceModel.value = configured && modelConfig.models.includes(configured)
+        ? configured
+        : modelConfig.defaults.model
+    }
   } catch {
     config.value = null
   }
@@ -240,6 +249,14 @@ onMounted(async () => {
         <div v-if="config?.processing_options" class="muted processing-note">
           预处理用于识别前的整段音频。说话人片段继承已勾选项，只补做其余选中的后处理。
           <span v-if="asrEngine === 'moss'">MOSS 未识别片段固定放大、降噪后补识别一次，不受以上选项影响。</span>
+        </div>
+        <div v-if="config?.segment_enhancement" class="option-row">
+          <label class="option-label" for="upload-enhance-model">降噪模型</label>
+          <select id="upload-enhance-model" v-model="enhanceModel">
+            <option v-for="model in config.segment_enhancement.models" :key="model" :value="model">
+              {{ model }}
+            </option>
+          </select>
         </div>
         <div class="option-row">
           <label class="option-label">ASR 方案</label>
@@ -306,6 +323,8 @@ onMounted(async () => {
               <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
               <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
               <span v-if="task.options && task.options.asr_engine" class="badge option-badge">{{ optionLabel(task) }}</span>
+              <span v-if="task.options?.enhance_model && (task.options.pre_enhance || task.options.post_enhance)"
+                    class="badge option-badge">{{ task.options.enhance_model }}</span>
               <span class="muted task-time">{{ formatDateTime(task.created_at) }}</span>
             </div>
             <div v-if="task.status === 'running' || task.status === 'queued'" class="task-progress">

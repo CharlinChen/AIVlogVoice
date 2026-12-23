@@ -86,7 +86,7 @@ def normalize_segment_wav(
         apply_to_non_speech=apply_non_speech,
     )
     if abs(gain_db) < 1e-6:
-        # still re-encode to a clean PCM s16le mono 48k for consistent encoding
+        # A zero gain setting still limits samples that exceed full scale.
         ffmpeg_utils.apply_gain_limiter(cfg, src_wav, dst_wav, gain_db=0.0, limit_linear=1.0)
     else:
         limit_linear = min(1.0, 10.0 ** (peak_limit / 20.0))

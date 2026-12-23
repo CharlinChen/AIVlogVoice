@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -10,8 +12,9 @@ from fastapi.responses import FileResponse
 
 from backend.api.deps import api_error, get_state, get_workspace
 from backend.api.tasks import validate_task_id_or_400
+from backend.pipeline import ffmpeg_utils
 from backend.pipeline.options import InvalidOption, parse_upload_options, resolve_task_options
-from backend.pipeline.reprocess import TAIL_STEP_MS, validate_reprocess_bounds, validate_tail_extension
+from backend.pipeline.reprocess import TAIL_STEP_MS, parse_segment_enhance, validate_reprocess_bounds, validate_tail_extension
 from backend.services.speakers import apply_segment_edit
 from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
@@ -83,6 +86,42 @@ def get_segment_audio(request: Request, task_id: str, segment_id: str):
     if not path.is_file():
         raise api_error(404, "not_found", "audio file missing")
     return FileResponse(path, media_type="audio/mpeg")
+
+
+@router.get("/{segment_id}/original-audio")
+def get_segment_original_audio(request: Request, task_id: str, segment_id: str):
+    """Cut the saved segment bounds from the uploaded recording for A/B playback."""
+    state = get_state(request)
+    validate_task_id_or_400(task_id)
+    _validate_seg(segment_id)
+    ws = get_workspace(state, task_id)
+    result = ws.read_result()
+    if not isinstance(result, dict):
+        raise api_error(404, "result_not_ready", "result is not ready yet")
+    seg = _find_segment(result, segment_id)
+    start_ms, end_ms = seg["start_ms"], seg["end_ms"]
+    try:
+        source_rel = result.get("source_file") or (ws.read_task() or {}).get("source_path")
+        if not source_rel:
+            raise api_error(404, "not_found", "找不到原始录音。")
+        source = ws.resolve_existing(source_rel)
+        preview_dir = ws.resolve("work/original-preview")
+    except WorkspaceError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message) from exc
+    preview = preview_dir / f"{segment_id}_{start_ms}_{end_ms}.wav"
+    if not preview.is_file():
+        preview_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cut-", dir=preview_dir) as tmp:
+            staged = Path(tmp) / "original.wav"
+            try:
+                ffmpeg_utils.cut_wav(state.cfg, source, staged, start_ms=start_ms, end_ms=end_ms, channels=None)
+            except ffmpeg_utils.FfmpegError as exc:
+                logger.warning("original preview failed for %s/%s: %s", task_id, segment_id, exc)
+                raise api_error(500, "original_preview_failed", "无法截取原始录音。") from exc
+            with state.manager.lock_for(task_id):
+                if not preview.is_file():
+                    staged.replace(preview)
+    return FileResponse(preview, media_type="audio/wav")
 
 
 @router.patch("/{segment_id}")
@@ -173,6 +212,8 @@ def reprocess_segment(request: Request, task_id: str, segment_id: str, body: dic
                 options = parse_upload_options(
                     profile, asr_engine_raw=requested["asr_engine"], processing=requested,
                 )
+                if "enhancement" in raw:
+                    options["enhancement"] = parse_segment_enhance(raw["enhancement"])
             except InvalidOption as exc:
                 raise api_error(400, "invalid_option", str(exc)) from exc
             if options["asr_engine"] == "moss":

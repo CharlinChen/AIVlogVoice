@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getOperation, getPublicConfig, getSegment, getTask, listSpeakers, patchSegment, reprocessSegment } from '../api/tasks'
-import type { AsrEngine, Operation, PublicConfig, Segment, Speaker, TaskDetail, TaskOptions } from '../types'
+import type {
+  AsrEngine, Operation, PublicConfig, Segment, SegmentEnhancement, SegmentReprocessOptions, Speaker, TaskDetail,
+} from '../types'
 import { ApiError, errorMessage } from '../api/client'
 import { formatDurationMs, SPEAKER_ID_RE, speakerDisplay, STATUS_LABEL } from '../utils/format'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
@@ -35,9 +37,10 @@ const effects = [
   { key: 'sr', name: '超分辨率' },
   { key: 'loudness', name: '响度归一化' },
 ] as const
-const pre = reactive({ enhance: false, sr: false, loudness: false })
-const post = reactive({ enhance: true, sr: true, loudness: true })
+const pre = reactive({ enhance: true, sr: false, loudness: false })
+const post = reactive({ enhance: true, sr: false, loudness: true })
 const asrEngine = ref<AsrEngine>('funasr')
+const enhancement = ref<SegmentEnhancement | null>(null)
 
 const saving = ref(false)
 const op = ref<Operation | null>(null)
@@ -45,12 +48,20 @@ const reprocessing = ref(false)
 const opError = ref<string | null>(null)
 let pollTimer: number | null = null
 
-const { playingSegmentId, playError, play, pause } = useAudioPlayer()
+const { playingSegmentId, playError, play, pause, currentTime } = useAudioPlayer()
 
-const audioUrl = computed(() => {
+const processedAudioUrl = computed(() => {
   if (!segment.value) return ''
   return `/api/tasks/${taskId.value}/segments/${segment.value.segment_id}/audio?v=${segment.value.file_rev}`
 })
+const originalAudioUrl = computed(() => {
+  if (!segment.value) return ''
+  const { segment_id, start_ms, end_ms } = segment.value
+  return `/api/tasks/${taskId.value}/segments/${segment_id}/original-audio?v=${start_ms}-${end_ms}`
+})
+const originalPlaybackId = computed(() => `original:${taskId.value}:${segmentId.value}`)
+const playingOriginal = computed(() => playingSegmentId.value === originalPlaybackId.value)
+const playingProcessed = computed(() => playingSegmentId.value === segment.value?.segment_id)
 
 const totalDuration = computed(() => task.value?.duration_ms || 0)
 const dirty = computed(() => {
@@ -88,6 +99,20 @@ function discardTailExtension() {
   void router.replace({ query: {} })
 }
 
+function fillProcessingForm(seg: Segment, cfg: PublicConfig) {
+  const options = seg.reprocess_options
+  enhancement.value = cfg.segment_enhancement
+    ? { ...cfg.segment_enhancement.defaults, ...seg.reprocess_options?.enhancement }
+    : null
+  pre.enhance = options?.pre_enhance ?? true
+  pre.sr = options?.pre_sr ?? false
+  pre.loudness = options?.pre_loudness ?? false
+  post.enhance = options?.post_enhance ?? true
+  post.sr = options?.post_sr ?? false
+  post.loudness = options?.post_loudness ?? true
+  asrEngine.value = options?.asr_engine ?? 'funasr'
+}
+
 async function loadAll() {
   try {
     const [detail, seg, spks, cfg] = await Promise.all([
@@ -101,17 +126,8 @@ async function loadAll() {
     speakers.value = spks
     config.value = cfg
     fillForm(seg)
+    fillProcessingForm(seg, cfg)
     loadError.value = null
-    const options = detail.options
-    pre.enhance = options?.pre_enhance ?? (
-      cfg.profile.enhance.enabled && (options?.enhance ?? true)
-    )
-    pre.sr = options?.pre_sr ?? false
-    pre.loudness = options?.pre_loudness ?? false
-    post.enhance = options?.post_enhance ?? true
-    post.sr = options?.post_sr ?? cfg.profile.sr.enabled
-    post.loudness = options?.post_loudness ?? (cfg.loudness.enabled !== false)
-    asrEngine.value = options?.asr_engine ?? 'funasr'
     const extension = Number(route.query.extend)
     if (Number.isSafeInteger(extension) && extension > 0 && extension % 100 === 0) {
       if (Number(route.query.start) === seg.start_ms && Number(route.query.end) === seg.end_ms) {
@@ -128,7 +144,7 @@ async function loadAll() {
     )
     if (active && !reprocessing.value) {
       reprocessing.value = true
-      pollOperation(active.op_id)
+      pollOperation(active.op_id, true)
     }
   } catch (err) {
     loadError.value = errorMessage(err)
@@ -205,10 +221,13 @@ async function onReprocess() {
   opError.value = null
   reprocessing.value = true
   try {
-    const options: TaskOptions = { asr_engine: asrEngine.value }
+    const options: SegmentReprocessOptions = { asr_engine: asrEngine.value }
     for (const { key } of effects) {
       options[`pre_${key}`] = pre[key]
       options[`post_${key}`] = pre[key] || post[key]
+    }
+    if (enhancement.value && (pre.enhance || post.enhance)) {
+      options.enhancement = { ...enhancement.value }
     }
     const res = await reprocessSegment(taskId.value, segmentId.value, {
       start_ms: startMs.value,
@@ -224,7 +243,7 @@ async function onReprocess() {
   }
 }
 
-function pollOperation(opId: string) {
+function pollOperation(opId: string, resumed = false) {
   if (pollTimer !== null) window.clearTimeout(pollTimer)
   const tick = async () => {
     try {
@@ -236,7 +255,10 @@ function pollOperation(opId: string) {
         pollTimer = null
         opError.value = null
         if (tailExtension.value) discardTailExtension()
-        if (segment.value) fillForm(segment.value)
+        if (segment.value) {
+          fillForm(segment.value)
+          if (resumed && config.value) fillProcessingForm(segment.value, config.value)
+        }
         showToast('该片段已重新处理完成')
         return
       }
@@ -255,12 +277,14 @@ function pollOperation(opId: string) {
   void tick()
 }
 
-async function togglePlay() {
+async function togglePlay(original: boolean) {
   if (!segment.value) return
-  if (playingSegmentId.value === segment.value.segment_id) {
+  const id = original ? originalPlaybackId.value : segment.value.segment_id
+  if (playingSegmentId.value === id) {
     pause()
   } else {
-    await play(segment.value.segment_id, audioUrl.value)
+    const startAt = playingOriginal.value || playingProcessed.value ? currentTime() : 0
+    await play(id, original ? originalAudioUrl.value : processedAudioUrl.value, startAt)
   }
 }
 
@@ -299,12 +323,17 @@ onBeforeUnmount(() => {
 
     <template v-if="segment">
       <section class="card">
-        <div class="row">
-          <button :class="{ primary: playingSegmentId === segment.segment_id }" @click="togglePlay">
-            {{ playingSegmentId === segment.segment_id ? '⏸ 停止试听' : '▶ 试听当前片段' }}
+        <div class="row wrap" role="group" aria-label="处理前后对比试听">
+          <button type="button" :class="{ primary: playingOriginal }" :aria-pressed="playingOriginal"
+                  @click="togglePlay(true)">
+            {{ playingOriginal ? '⏸ 停止原音' : '▶ 处理前 · 原音' }}
+          </button>
+          <button type="button" :class="{ primary: playingProcessed }" :aria-pressed="playingProcessed"
+                  @click="togglePlay(false)">
+            {{ playingProcessed ? '⏸ 停止处理后音频' : '▶ 处理后 · 当前音频' }}
           </button>
           <span v-if="playError" class="error-text">⚠ {{ playError }}</span>
-          <span class="muted small">{{ segment.audio_file }}</span>
+          <span v-else class="muted small">按已保存的片段边界试听，播放中切换会从同一位置继续。</span>
         </div>
         <div v-if="opError" class="error-banner inline-error">{{ opError }}</div>
 
@@ -386,6 +415,43 @@ onBeforeUnmount(() => {
             </label>
           </div>
         </fieldset>
+        <details v-if="enhancement && config?.segment_enhancement && (pre.enhance || post.enhance)"
+                 class="enhancement-details" open>
+          <summary>降噪设置</summary>
+          <fieldset :disabled="busy" aria-label="降噪设置">
+            <div class="enhancement-grid">
+              <div>
+                <label for="enhancement-model">降噪模型</label>
+                <select id="enhancement-model" v-model="enhancement.model">
+                  <option v-for="model in config.segment_enhancement.models" :key="model" :value="model">
+                    {{ model }}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label for="enhancement-chunk-ms">分块长度（ms）</label>
+                <input id="enhancement-chunk-ms" v-model.number="enhancement.chunk_ms" type="number"
+                       min="1000" max="60000" step="1" />
+              </div>
+              <div>
+                <label for="enhancement-overlap-ms">相邻块重叠（ms）</label>
+                <input id="enhancement-overlap-ms" v-model.number="enhancement.overlap_ms" type="number"
+                       min="0" :max="Math.floor(enhancement.chunk_ms / 2)" step="1" />
+              </div>
+              <div>
+                <label for="enhancement-gain">降噪前最大增益（dB）</label>
+                <input id="enhancement-gain" v-model.number="enhancement.max_gain_db" type="number"
+                       min="0" max="24" step="0.1" />
+              </div>
+              <div>
+                <label for="enhancement-peak">放大目标峰值（dBFS）</label>
+                <input id="enhancement-peak" v-model.number="enhancement.peak_dbfs" type="number"
+                       min="-60" max="0" step="0.1" :disabled="!enhancement.max_gain_db" />
+              </div>
+            </div>
+            <p class="muted small enhancement-hint">设置仅用于当前片段。最大增益为 0 时跳过降噪前放大。</p>
+          </fieldset>
+        </details>
         <div class="row wrap">
           <label for="asr-engine">ASR 方案</label>
           <select id="asr-engine" v-model="asrEngine" :disabled="busy">
@@ -497,6 +563,28 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+.enhancement-details summary {
+  cursor: pointer;
+}
+.enhancement-details fieldset {
+  margin-top: 8px;
+  min-width: 0;
+}
+.enhancement-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  gap: 12px;
+}
+.enhancement-grid input,
+.enhancement-grid select {
+  display: block;
+  margin-top: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.enhancement-hint {
+  margin: 8px 0 0;
 }
 .meta-grid {
   display: grid;

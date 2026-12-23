@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from backend.pipeline.models import read_clearvoice_mono, restore_sr_tail
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,31 +56,20 @@ def _superresolve(network, waves):
         # Use the same complete frames as file inference. Keep the original sub-hop tail.
         size = mel.shape[-1] * network.args.hop_size
         signal = bandwidth_sub(audio.astype(np.float32), prediction[:size])
-        if not 0 <= len(audio) - len(signal) < network.args.hop_size:
-            raise ValueError("unexpected SR output length")
-        result.append(np.concatenate((signal, audio[len(signal):])))
+        result.append(restore_sr_tail(signal, audio, network.args.hop_size))
     return result
 
 
 def infer(models, pairs: list[tuple[Path, Path]], *, sr: bool):
-    """Mirror ClearVoice 0.1.2 DataReader normalization and sample-rate conversion."""
+    """Run a batch with the same floating-point input as single-file inference."""
     import torch
-    from clearvoice.dataloader.dataloader import audio_norm
 
     rate = 48000 if sr else 16000
     name = "MossFormer2_SR_48K" if sr else "FRCRN_SE_16K"
     cv = models.clearvoice("speech_super_resolution" if sr else "speech_enhancement", name, rate)
     waves, gains = [], []
     for src, _ in pairs:
-        wave, source_rate = sf.read(src, dtype="float64")
-        if wave.ndim != 1:
-            raise ValueError("expected mono audio")
-        gain = 1
-        if not sr and np.ptp(wave) > 0:
-            wave, gain = audio_norm(wave)
-        if source_rate != rate:
-            import librosa
-            wave = librosa.resample(wave, orig_sr=source_rate, target_sr=rate)
+        wave, gain = read_clearvoice_mono(src, rate, normalize=not sr)
         waves.append(wave)
         gains.append(gain)
     with torch.no_grad():
@@ -96,8 +87,7 @@ def infer(models, pairs: list[tuple[Path, Path]], *, sr: bool):
         samples = output[i][:length] * gains[i]
         if samples.shape != (length,) or not np.isfinite(samples).all():
             raise ValueError(f"invalid {name} output")
-        pcm = np.clip(samples * 32768, -32768, 32767).astype(np.int16)
-        sf.write(dst, pcm, rate, subtype="PCM_16")
+        sf.write(dst, samples, rate, subtype="FLOAT")
 
 
 def run(models, pairs, *, sr, single):

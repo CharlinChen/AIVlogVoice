@@ -55,9 +55,9 @@ def main():
     if use_preview:
         os.environ["AIVLOG_DATA_DIR"] = str(preview)
     cfg = load_config()
-    host, port = "127.0.0.1", int(cfg.server.get("port", 8000))
+    host, port = "127.0.0.1", int(cfg.server.get("port", 28736))
     if use_preview:
-        port = 8001
+        port = 28737
     url = f"http://{host}:{port}/"
     print(f"任务目录  {cfg.workspaces_dir}", flush=True)
     with socket.socket() as probe:

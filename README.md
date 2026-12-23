@@ -5,9 +5,9 @@
 ## 功能
 
 - **上传即处理**：任意 ffmpeg 可读音频（wav/mp3/m4a/aac/flac/ogg 等），每条音频生成独立工作区 `data/workspaces/<task_id>/`
-- **音频管线**
+- **音频管线**：中间 WAV 使用 32 位浮点，片段仍输出为 MP3。相同采样率和声道数下，浮点 WAV 的音频数据约占 16 位 PCM 的两倍空间。
   - `preprocess`：ffprobe 读取时长/采样率/声道，生成 16 kHz 单声道 WAV（原始文件只读）
-  - `enhance`：ClearerVoice `FRCRN_SE_16K` 降噪/人声增强（分块 + 交叉淡入淡出，可配置/可关闭）
+  - `enhance`：ClearerVoice 降噪/人声增强，上传页可选模型，默认 `MossFormerGAN_SE_16K`（分块 + 交叉淡入淡出）
   - `asr`：FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` + `cam++` 聚类，句子级时间轴；长音频采用分块谱聚类 + 抽样二次聚类（修复 FunASR 在大 embedding 数下的 UMAP 聚类塌缩）
   - `contiguity`：句内大静音拆分、连续时间轴补齐（`low_confidence` / `non_speech` 填充段）、共享边界能量谷底吸附
   - `split`：从 16 kHz 增强音频切出片段；**仅说话人片段**逐片段 `MossFormer2_SR_48K` 升采样 16k→48k，非说话人片段保持 16k；逐片段响度归一（目标 -16 LUFS + 限幅）；MP3 编码（`libmp3lame -q:a 4`，DVD 质量）落盘到 `output/speakers/<speaker_id>/` 或 `output/non_speech/`
@@ -62,6 +62,7 @@ AIVlogVoice/
 
 | 模型（配置名） | 配置位置 | 来源仓库 | 缓存目录 |
 |---|---|---|---|
+| `MossFormerGAN_SE_16K`（默认降噪/增强） | `profiles.<name>.enhance.model` | HuggingFace `alibabasglab/MossFormerGAN_SE_16K`（`snapshot_download`） | `data/models/clearvoice/checkpoints/MossFormerGAN_SE_16K/` |
 | `FRCRN_SE_16K`（降噪/增强） | `profiles.<name>.enhance.model` | HuggingFace `alibabasglab/FRCRN_SE_16K`（`snapshot_download`） | `data/models/clearvoice/checkpoints/FRCRN_SE_16K/` |
 | `MossFormer2_SR_48K`（升采样 16k→48k） | `profiles.<name>.sr.model` | HuggingFace `alibabasglab/MossFormer2_SR_48K` | `data/models/clearvoice/checkpoints/MossFormer2_SR_48K/` |
 | `paraformer-zh`（ASR） | `profiles.<name>.asr.model` | ModelScope `iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch` | `data/models/modelscope/models/iic--speech_seaco_paraformer_large_.../snapshots/master` |
@@ -173,7 +174,7 @@ curl -s -X POST http://127.0.0.1:8898/v1/audio/transcriptions \
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `model_profile` | `default` | 选择 `profiles` 下的 profile；`lightweight` 为无增强/无超分/CPU 的示例 |
-| `profiles.<name>.enhance.model` | `FRCRN_SE_16K` | ClearerVoice 增强模型（16k） |
+| `profiles.<name>.enhance.model` | `MossFormerGAN_SE_16K` | 新上传任务的默认 ClearerVoice 增强模型 |
 | `profiles.<name>.sr.model` / `sr.enabled` | `MossFormer2_SR_48K` / `true` | 输出阶段逐片段升采样（仅说话人片段） |
 | `profiles.<name>.asr.*` | `paraformer-zh` + `fsmn-vad` + `ct-punc` + `cam++` | FunASR 组件、`input_source: enhanced|original`、`low_confidence_threshold`；`spk_chunk_size: 2048`、`spk_cluster_samples: 10` 为长音频分块聚类参数 |
 | `pipeline.bridge_gap_ms` | `800` | 相邻句子间隙 < 该值桥接为连续片段，≥ 该值生成填充段 |
@@ -198,25 +199,25 @@ curl -s -X POST http://127.0.0.1:8898/v1/audio/transcriptions \
 
 ## 运行
 
-Windows 完成安装后，双击项目根目录的 `start.bat`。脚本使用项目的 `.venv`，检查 FFmpeg 和 ffprobe，前端缺失或源文件较新时自动构建。服务就绪后自动打开本地网页，默认地址为 `http://127.0.0.1:8000/`。保留启动窗口，按 Ctrl+C 停止服务。MOSS 仍由任务按需启动。
+Windows 完成安装后，双击项目根目录的 `start.bat`。脚本使用项目的 `.venv`，检查 FFmpeg 和 ffprobe，前端缺失或源文件较新时自动构建。服务就绪后自动打开本地网页，默认地址为 `http://127.0.0.1:28736/`。保留启动窗口，按 Ctrl+C 停止服务。MOSS 仍由任务按需启动。
 
-若项目中已有 `data/processing-preview/workspaces` 且未设置 `AIVLOG_DATA_DIR` 或 `AIVLOG_CONFIG`，BAT 会使用该目录并打开 `http://127.0.0.1:8001/`。原来 8000 服务的任务仍保存在原目录。
+若项目中已有 `data/processing-preview/workspaces` 且未设置 `AIVLOG_DATA_DIR` 或 `AIVLOG_CONFIG`，BAT 会使用该目录并打开 `http://127.0.0.1:28737/`。普通模式的任务仍保存在原目录。
 
 重复启动会打开已运行的服务。新启动服务时，BAT 会自动重试上次退出时仍在运行或排队、启动检查后标记为中断的任务。先前已标记中断或失败的任务需在页面手动重试。设置环境变量 `AIVLOG_NO_BROWSER=1` 可关闭自动打开网页功能。
 
 ```bash
 # 开发：后端
-.venv/Scripts/python -m uvicorn backend.main:app --reload --port 8000
-# 开发：前端（Vite 5173，/api 代理到 127.0.0.1:8000）
+.venv/Scripts/python -m uvicorn backend.main:app --reload --port 28736
+# 开发：前端（Vite 28738，/api 代理到 127.0.0.1:28736）
 cd frontend && npm run dev
 
 # 构建前端 + 单进程演示部署（FastAPI 直接托管 frontend/dist）
 cd frontend && npm run build
-cd .. && .venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-# 浏览器打开 http://127.0.0.1:8000/
+cd .. && .venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 28736
+# 浏览器打开 http://127.0.0.1:28736/
 
 # 无 GPU/模型联调（假模型）
-AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 8000
+AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 28736
 ```
 
 - 默认只绑定 `127.0.0.1`（无鉴权、单用户演示用）；局域网演示自行改 `--host`。

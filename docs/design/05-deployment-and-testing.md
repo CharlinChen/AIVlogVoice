@@ -74,17 +74,17 @@ Windows / 8GB 显存要点（完整列表见 `README.md`「环境坑」）：
 
 ```bash
 # 后端
-.venv/Scripts/python -m uvicorn backend.main:app --reload --port 8000
+.venv/Scripts/python -m uvicorn backend.main:app --reload --port 28736
 # 前端
-cd frontend && npm run dev   # Vite 5173，proxy /api -> 127.0.0.1:8000
+cd frontend && npm run dev   # Vite 28738，proxy /api -> 127.0.0.1:28736
 ```
 
 ### 3.2 单进程演示部署
 
 ```bash
 cd frontend && npm run build          # 生成 frontend/dist
-.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-# 浏览器打开 http://127.0.0.1:8000
+.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 28736
+# 浏览器打开 http://127.0.0.1:28736
 ```
 
 - 启动流程：加载配置 → 创建 data 目录 → 修复 interrupted 状态 → 启动 worker 线程 → 提供 API 与静态文件。

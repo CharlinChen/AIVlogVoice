@@ -16,7 +16,7 @@ from backend.pipeline import ffmpeg_utils, splitter
 from backend.pipeline.errors import PipelineError
 from backend.pipeline.main_runner import active_stages, run_main_pipeline
 from backend.pipeline.models import ModelCache
-from backend.pipeline.options import prepared_source, remaining_steps, resolve_task_options
+from backend.pipeline.options import apply_task_enhance_model, prepared_source, remaining_steps, resolve_task_options
 from backend.pipeline.reprocess import (
     apply_boundary_change,
     reprocess_segment_clip,
@@ -145,6 +145,7 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
             return
         profile = cfg.profile()
         options = resolve_task_options(task, profile)
+        apply_task_enhance_model(profile, options, result)
         override = payload.get("options")
         extension = payload.get("tail_extension_ms", 0)
         steps = remaining_steps(options)
@@ -228,7 +229,7 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
                         ws, cfg, ctx, result, segment_id=segment_id,
                         start_ms=start_ms, end_ms=end_ms, clip=clip,
                         loud_stats=loud_stats, mp3_tmp=mp3_tmp, temp_root=temp_root,
-                        update_op=update_op,
+                        update_op=update_op, reprocess_options=override,
                     )
             except PipelineError as exc:
                 logger.exception("segment reprocess failed: task=%s seg=%s op=%s", task_id, segment_id, op_id)
@@ -255,6 +256,7 @@ def _commit_reprocess(
     mp3_tmp: Path,
     temp_root: Path,
     update_op,
+    reprocess_options: dict[str, Any] | None,
 ) -> None:
     """Apply reprocess result to result.json and workspace files with rollback support."""
     new_result = _clone_result(result)
@@ -277,6 +279,8 @@ def _commit_reprocess(
     seg["gain_db"] = loud_stats["gain_db"]
     seg["measured_lufs"] = loud_stats["measured_lufs"]
     seg["reprocessed"] = True
+    if reprocess_options is not None:
+        seg["reprocess_options"] = reprocess_options
     seg["reprocessed_at"] = now
     seg["updated_at"] = now
     seg["file_rev"] = int(now * 1000)
@@ -293,6 +297,7 @@ def _commit_reprocess(
     if neighbors:
         profile = cfg.profile()
         options = resolve_task_options(ws.read_task(), profile)
+        apply_task_enhance_model(profile, options, result)
         steps = remaining_steps(options)
         if steps is not None:
             profile["sr"]["enabled"] = options["post_sr"]

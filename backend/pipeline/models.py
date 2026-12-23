@@ -9,12 +9,12 @@ from __future__ import annotations
 import gc
 import logging
 import os
-import shutil
 import threading
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 
 from backend.config import Config
 
@@ -23,6 +23,69 @@ logger = logging.getLogger(__name__)
 
 class ModelLoadError(RuntimeError):
     """Raised when a model cannot be loaded (configuration/GPU/network)."""
+
+
+def read_clearvoice_mono(src_wav: Path, sample_rate: int, *, normalize: bool) -> tuple[np.ndarray, float]:
+    """Decode WAV samples using their declared format, preserving float headroom."""
+    wave, source_rate = sf.read(src_wav, dtype="float32")
+    if wave.ndim != 1 or not wave.size or not np.isfinite(wave).all():
+        raise ValueError("expected finite mono audio")
+    gain = 1.0
+    if normalize and np.ptp(np.abs(wave)) > 0:
+        from clearvoice.dataloader.dataloader import audio_norm
+
+        wave, gain = audio_norm(wave.astype(np.float64))
+    if source_rate != sample_rate:
+        import librosa
+
+        wave = librosa.resample(wave, orig_sr=source_rate, target_sr=sample_rate)
+    return wave.astype(np.float32, copy=False), gain
+
+
+def restore_sr_tail(samples: np.ndarray, source: np.ndarray, hop_size: int) -> np.ndarray:
+    """Keep the source tail when SR stops at its last complete analysis frame."""
+    missing = len(source) - len(samples)
+    if not 0 <= missing < hop_size:
+        raise ValueError("unexpected SR output length")
+    if not missing:
+        return samples
+    end = len(samples)
+    overlap = min(end, hop_size)
+    fade = np.linspace(0, 1, overlap, dtype=np.float32)
+    seam = samples[end - overlap:] * (1 - fade) + source[end - overlap:end] * fade
+    return np.concatenate((samples[:end - overlap], seam, source[end:]))
+
+
+def process_clearvoice_file(
+    cv: Any, src_wav: Path, dst_wav: Path, *, fake: bool, normalize: bool = False, sr: bool = False,
+) -> None:
+    """Use the pinned ClearVoice single-clip decoder with float samples and WAV output."""
+    if fake:
+        cv.write(cv(input_path=str(src_wav), online_write=False), output_path=str(dst_wav))
+        return
+
+    import torch
+    from clearvoice.utils.decode import decode_one_audio
+
+    network = cv.models[0]
+    rate = network.args.sampling_rate
+    wave, gain = read_clearvoice_mono(src_wav, rate, normalize=normalize)
+    model_input = wave
+    if getattr(network.args, "network", None) == "MossFormerGAN_SE_16K":
+        if not np.any(wave):
+            # GAN normalizes by waveform energy, which is zero on silent input.
+            sf.write(dst_wav, wave, rate, subtype="FLOAT")
+            return
+        if wave.size < rate:
+            model_input = np.pad(wave, (0, rate - wave.size))
+    with torch.no_grad():
+        enhanced = decode_one_audio(network.model, network.device, model_input[None, :], network.args)
+    samples = np.asarray(enhanced, dtype=np.float32)[:len(wave)] * gain
+    if samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
+        raise ValueError("invalid ClearVoice output")
+    if sr and len(samples) != len(wave):
+        samples = restore_sr_tail(samples, wave, network.args.hop_size)
+    sf.write(dst_wav, samples, rate, subtype="FLOAT")
 
 
 # ---------------------------------------------------------------- fakes
@@ -43,10 +106,8 @@ class FakeClearVoice:
         src = Path(results["input_path"]) if isinstance(results, dict) else Path(str(results))
         dst = Path(output_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
+        audio, sr = sf.read(src, dtype="float32")
         if self.task == "speech_super_resolution":
-            import soundfile as sf
-
-            audio, sr = sf.read(str(src), dtype="float32", always_2d=False)
             if audio.ndim > 1:
                 audio = audio[:, 0]
             ratio = self.sample_rate / float(sr)
@@ -55,9 +116,8 @@ class FakeClearVoice:
                 x_old = np.linspace(0.0, 1.0, num=audio.size, endpoint=False)
                 x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
                 audio = np.interp(x_new, x_old, audio).astype(np.float32)
-            sf.write(str(dst), audio, self.sample_rate, subtype="PCM_16")
-        else:
-            shutil.copyfile(src, dst)
+            sr = self.sample_rate
+        sf.write(dst, audio, sr, subtype="FLOAT")
 
 
 def _fake_sentence_plan(duration_ms: int, *, with_spk: bool) -> list[dict[str, Any]]:

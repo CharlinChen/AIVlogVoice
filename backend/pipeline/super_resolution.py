@@ -13,7 +13,7 @@ import soundfile as sf
 from backend.config import Config
 from backend.pipeline import ffmpeg_utils, offsets
 from backend.pipeline.errors import PipelineError
-from backend.pipeline.models import ModelCache
+from backend.pipeline.models import ModelCache, process_clearvoice_file
 from backend.services.progress import ProgressReporter
 from backend.services.workspace import Workspace
 
@@ -40,8 +40,7 @@ def superresolve_file(
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
-            result = cv(input_path=str(src_wav), online_write=False)
-            cv.write(result, output_path=str(out_tmp))
+            process_clearvoice_file(cv, src_wav, out_tmp, fake=cfg.fake_models, sr=True)
             break
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -94,14 +93,17 @@ def run_super_resolution(ws: Workspace, progress: ProgressReporter, cfg: Config,
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         # Stream overlapping chunks so two-hour recordings need only one window of RAM.
-        with sf.SoundFile(src_wav) as source, sf.SoundFile(dst_wav, "w", output_sr, 1, subtype="PCM_16") as dst:
+        wav_format = ffmpeg_utils.float_wav_format(duration_ms * output_sr // 1000)
+        with sf.SoundFile(src_wav) as source, sf.SoundFile(
+            dst_wav, "w", output_sr, 1, subtype="FLOAT", format=wav_format,
+        ) as dst:
             tail = np.empty(0, dtype=np.float32)
             for i, win in enumerate(windows):
                 chunk_in, chunk_out = tmp_dir / "input.wav", tmp_dir / "output.wav"
                 source.seek(win.start_ms * source.samplerate // 1000)
                 duration = win.end_ms - win.start_ms
                 samples = source.read(duration * source.samplerate // 1000, dtype="float32")
-                sf.write(chunk_in, samples, source.samplerate)
+                sf.write(chunk_in, samples, source.samplerate, subtype="FLOAT")
                 superresolve_file(
                     cfg, state["models"], chunk_in, chunk_out, model_name=model_name,
                     input_sr=source.samplerate, output_sr=output_sr,

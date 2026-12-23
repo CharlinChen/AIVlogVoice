@@ -1,7 +1,7 @@
 # 03 前端设计
 
 技术栈：Vue 3 + Vite + TypeScript（可换 React，契约不变）；无 UI 库强依赖，可用 Element Plus 或自研轻量组件。
-API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）。
+API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:28736`）。
 
 ## 1. 页面与路由
 
@@ -159,7 +159,7 @@ API 基础：同源 `/api`（开发期 Vite proxy 到 `http://127.0.0.1:8000`）
 ```text
 frontend/
   index.html
-  vite.config.ts           proxy /api -> 127.0.0.1:8000
+  vite.config.ts           proxy /api -> 127.0.0.1:28736
   src/
     main.ts, App.vue, router.ts
     api/ client.ts, tasks.ts, segments.ts

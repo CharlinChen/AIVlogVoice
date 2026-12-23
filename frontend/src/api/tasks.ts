@@ -5,6 +5,7 @@ import type {
   PublicConfig,
   ResultData,
   Segment,
+  SegmentReprocessOptions,
   Speaker,
   TaskDetail,
   TaskSummary,
@@ -104,7 +105,7 @@ export function reprocessSegment(taskId: string, segmentId: string, body: {
   start_ms?: number
   end_ms?: number
   tail_extension_ms?: number
-  options?: TaskOptions
+  options?: SegmentReprocessOptions
 }): Promise<{ op_id: string; status: string }> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}/reprocess`, {
     method: 'POST',

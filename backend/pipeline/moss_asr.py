@@ -461,7 +461,7 @@ def _cut_reference(
     if data.ndim > 1:
         data = data[:, 0]
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(dst_wav), np.asarray(data, dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    sf.write(str(dst_wav), np.asarray(data, dtype=np.float32), SAMPLE_RATE, subtype="FLOAT")
     return {"start_ms": a, "end_ms": min(duration_ms, a + _samples_to_ms(len(data)))}
 
 
@@ -486,7 +486,7 @@ def _write_chunk_wav(
     if peak > 0.999:
         arr = arr * (0.999 / peak)
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(dst_wav), arr, SAMPLE_RATE, subtype="PCM_16")
+    sf.write(str(dst_wav), arr, SAMPLE_RATE, subtype="FLOAT")
 
 
 @dataclass(frozen=True)
@@ -722,7 +722,7 @@ def _cached_gap(folder, wav, duration, refs):
         info = sf.info(wav)
     except (OSError, RuntimeError):
         return None
-    if info.samplerate != SAMPLE_RATE or info.frames != _ms_to_samples(duration):
+    if info.samplerate != SAMPLE_RATE or info.frames != _ms_to_samples(duration) or info.subtype != "FLOAT":
         return None
     response = read_json(folder / "responses/chunk_0000.json")
     return [response] if isinstance(response, dict) else None
@@ -735,7 +735,7 @@ def _merge_recovery_audio(wav, slots, clips):
         if len(audio) != _ms_to_samples(slot.duration):
             raise ValueError(f"invalid recovery clip length: {slot.index}")
         samples[_ms_to_samples(slot.start_ms):_ms_to_samples(slot.end_ms)] = audio
-    sf.write(wav, samples, SAMPLE_RATE, subtype="PCM_16")
+    sf.write(wav, samples, SAMPLE_RATE, subtype="FLOAT")
 
 
 def recover_gaps(ws, progress, cfg, state, segments):

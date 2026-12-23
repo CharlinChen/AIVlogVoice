@@ -1,12 +1,55 @@
 """Audio effect inheritance across recognition, export and manual edits."""
 from itertools import product
 from threading import Event
+from types import SimpleNamespace
 
+import numpy as np
+import pytest
 import soundfile as sf
 
 from backend.pipeline import enhance, ffmpeg_utils, loudness, moss_asr, super_resolution
+from backend.pipeline.models import restore_sr_tail
 from backend.pipeline.options import parse_upload_options, remaining_steps
+from backend.services import task_queue
 from tests.conftest import wait_for_operation, wait_for_task
+
+
+@pytest.mark.parametrize("output_rate", [16000, 48000])
+def test_single_clip_clearvoice_preserves_float_headroom(tmp_path, monkeypatch, output_rate):
+    from clearvoice.utils import decode
+
+    source = tmp_path / "input.wav"
+    output = tmp_path / "enhanced.wav"
+    quiet = np.full(5, 0.000001, dtype=np.float32)
+    expected = np.array([quiet[0], 1.02, 1.0, -1.02, -0.75], dtype=np.float32)
+    sf.write(source, quiet, output_rate, subtype="FLOAT")
+
+    def infer(model, device, inputs, args):
+        np.testing.assert_array_equal(inputs, quiet[None, :])
+        return expected
+
+    monkeypatch.setattr(decode, "decode_one_audio", infer)
+    network = SimpleNamespace(model=None, device="cpu", args=SimpleNamespace(sampling_rate=output_rate))
+    models = SimpleNamespace(clearvoice=lambda *_: SimpleNamespace(models=[network]))
+    cfg = SimpleNamespace(fake_models=False)
+    if output_rate == 16000:
+        enhance.enhance_file(cfg, models, source, output, model_name="FRCRN_SE_16K")
+    else:
+        super_resolution.superresolve_file(
+            cfg, models, source, output, model_name="MossFormer2_SR_48K", input_sr=output_rate, output_sr=output_rate,
+        )
+
+    samples, rate = sf.read(output, dtype="float32")
+    assert rate == output_rate
+    assert sf.info(output).subtype == "FLOAT"
+    np.testing.assert_array_equal(samples, expected)
+
+
+def test_super_resolution_keeps_the_original_sub_frame_tail():
+    samples = np.ones(5, dtype=np.float32)
+    source = np.full(7, 0.4, dtype=np.float32)
+    result = restore_sr_tail(samples, source, hop_size=3)
+    np.testing.assert_allclose(result, [1.0, 1.0, 1.0, 0.7, 0.4, 0.4, 0.4])
 
 
 def test_all_processing_combinations():
@@ -84,6 +127,8 @@ def test_preprocessing_is_inherited(client, sample_wav, monkeypatch):
     ws = client.app.state.aivlog.manager.get(tid)
     assert sf.info(ws.work_dir / "audio_normalized.wav").samplerate == 48000
     assert sf.info(ws.work_dir / "audio_asr_16k.wav").samplerate == 16000
+    for name in ("audio_original_16k", "audio_enhanced", "audio_superres_48k", "audio_normalized", "audio_asr_16k"):
+        assert sf.info(ws.work_dir / f"{name}.wav").subtype == "FLOAT"
     assert events == ["enhance_file", "superresolve_file", "normalize_segment_wav"]
     sid = next(s["segment_id"] for s in result["segments"] if s["speaker_id"])
     events.clear()
@@ -199,3 +244,84 @@ def test_reprocess_with_all_effects_off_serves_original_clip(client, sample_wav,
     after = client.get(route).json()
     assert after["audio_url"] != segment["audio_url"]
     assert client.get(after["audio_url"]).content == expected.read_bytes()
+
+
+@pytest.mark.parametrize("before_asr", [True, False])
+def test_segment_enhancement_settings(client, sample_wav, monkeypatch, before_asr):
+    disabled = {f"{stage}_{effect}": False for stage in ("pre", "post")
+                for effect in ("enhance", "sr", "loudness")}
+    tid, original_options, result = upload(client, sample_wav, disabled)
+    segment = next(s for s in result["segments"] if s["speaker_id"])
+    route = f"/api/tasks/{tid}/segments/{segment['segment_id']}"
+    config = client.get("/api/config").json()["segment_enhancement"]
+    assert config["defaults"] == {
+        "model": "MossFormerGAN_SE_16K", "chunk_ms": 30000, "overlap_ms": 1000,
+        "max_gain_db": 0, "peak_dbfs": -1,
+    }
+    model = "MossFormer2_SE_48K"
+    assert model in config["models"]
+    settings = {"model": model, "chunk_ms": 1000, "overlap_ms": 250, "max_gain_db": 12, "peak_dbfs": -6}
+    options = {**disabled, "pre_enhance": before_asr, "post_enhance": True, "enhancement": settings}
+    for invalid in ({"overlap_ms": 501}, {"model": "../wrong-model"}, {"max_gain_db": -1}):
+        bad_options = {**options, "enhancement": {**settings, **invalid}}
+        assert client.post(f"{route}/reprocess", json={"options": bad_options}).status_code == 400
+
+    calls = []
+    enhance_file = enhance.enhance_file
+    finished = Event()
+    run_reprocess = task_queue.run_segment_reprocess_job
+
+    def track(cfg, models, source, target, *, model_name):
+        samples, rate = sf.read(source, dtype="float32")
+        assert rate == 48000 and sf.info(source).subtype == "FLOAT"
+        calls.append((model_name, source.parent.name, samples))
+        return enhance_file(cfg, models, source, target, model_name=model_name)
+
+    def track_completion(*args):
+        try:
+            run_reprocess(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(enhance, "enhance_file", track)
+    monkeypatch.setattr(task_queue, "run_segment_reprocess_job", track_completion)
+    response = client.post(f"{route}/reprocess", json={"options": options})
+    assert response.status_code == 202, response.text
+    assert finished.wait(15)
+    operation = client.get(f"/api/operations/{response.json()['op_id']}").raise_for_status().json()
+    assert operation["status"] == "done", operation
+    assert [(m, folder) for m, folder, _ in calls] == [(model, "pre" if before_asr else "post")] * 3
+    first, second, _ = [samples for _, _, samples in calls]
+    assert first.size == second.size == 48000
+    np.testing.assert_array_equal(first[-12000:], second[:12000])
+    assert max(np.max(np.abs(samples)) for _, _, samples in calls) == pytest.approx(10 ** (-6 / 20), abs=1e-5)
+    assert client.get(route).json()["reprocess_options"]["enhancement"] == settings
+    assert client.get(f"/api/tasks/{tid}").json()["options"] == original_options
+
+
+def test_upload_persists_selected_enhancement_model(client, sample_wav, monkeypatch):
+    default_model = "MossFormerGAN_SE_16K"
+    assert client.get("/api/config").json()["profile"]["enhance"]["model"] == default_model
+    with sample_wav.open("rb") as upload_file:
+        rejected = client.post("/api/tasks", files={"file": ("sample.wav", upload_file)},
+                               data={"enhance_model": "wrong-model"})
+    assert rejected.status_code == 400
+
+    calls = []
+    infer = enhance.enhance_file
+
+    def track(*args, **kwargs):
+        calls.append(kwargs["model_name"])
+        return infer(*args, **kwargs)
+
+    monkeypatch.setattr(enhance, "enhance_file", track)
+    for selection, expected_model, pre in (({}, default_model, True),
+                                            ({"enhance_model": "FRCRN_SE_16K"}, "FRCRN_SE_16K", False)):
+        calls.clear()
+        tid, options, result = upload(client, sample_wav, {
+            **selection, "pre_enhance": str(pre), "post_enhance": "true", "post_sr": "false",
+        })
+        assert options["enhance_model"] == expected_model
+        assert client.get(f"/api/tasks/{tid}").json()["options"]["enhance_model"] == expected_model
+        assert result["pipeline_config"]["enhance"]["model"] == expected_model
+        assert calls and set(calls) == {expected_model}

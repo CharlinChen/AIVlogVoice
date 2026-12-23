@@ -1,5 +1,9 @@
 import json
+from io import BytesIO
 from pathlib import Path
+
+import numpy as np
+import soundfile as sf
 
 from tests.conftest import wait_for_operation, wait_for_task
 
@@ -82,6 +86,34 @@ def test_range_request_support(client, sample_wav):
     if r.status_code == 206:
         assert len(r.content) == 100
         assert "content-range" in {k.lower() for k in r.headers.keys()}
+
+
+def test_original_audio_preview_matches_saved_segment_and_supports_seeking(client, sample_wav, tmp_path):
+    mono, rate = sf.read(sample_wav, dtype="float32")
+    stereo = np.column_stack((mono, mono * -0.5))
+    upload = tmp_path / "stereo.wav"
+    sf.write(upload, stereo, rate, subtype="FLOAT")
+    tid = _create_done_task(client, upload)
+    result = client.get(f"/api/tasks/{tid}/result").json()
+    seg = next(s for s in result["segments"] if s["kind"] == "speech")
+    url = f"/api/tasks/{tid}/segments/{seg['segment_id']}/original-audio"
+    ws = client.app.state.aivlog.manager.get(tid)
+    cache = ws.work_dir / "original-preview"
+    assert not cache.exists()
+
+    response = client.get(url).raise_for_status()
+    assert response.headers["content-type"] == "audio/wav"
+    actual, actual_rate = sf.read(BytesIO(response.content), dtype="float32")
+    assert actual_rate == rate
+    start, end = (seg[key] * rate // 1000 for key in ("start_ms", "end_ms"))
+    np.testing.assert_array_equal(actual, stereo[start:end])
+    cached, = cache.glob("*.wav")
+    assert not list(cache.glob("cut-*"))
+    mtime = cached.stat().st_mtime_ns
+    partial = client.get(url, headers={"Range": "bytes=64-127"})
+    assert partial.status_code == 206
+    assert partial.content == response.content[64:128]
+    assert cached.stat().st_mtime_ns == mtime
 
 
 def test_patch_segment_text_and_speaker_moves_file(client, sample_wav):

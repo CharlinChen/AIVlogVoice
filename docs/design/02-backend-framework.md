@@ -15,7 +15,7 @@
 ```yaml
 server:
   host: 127.0.0.1
-  port: 8000
+  port: 28736
   max_upload_mb: 8192          # 单文件上传上限
   disk_min_free_gb: 20         # 上传前磁盘剩余阈值
 

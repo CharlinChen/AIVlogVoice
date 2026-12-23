@@ -44,7 +44,7 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 
 - 后处理见设计 01 §9.3。主任务补识别结束后释放本工作区管理的 vLLM。降噪和超分共享单一 GPU 执行线程，CPU 线程池负责切片和编码，逐段记录断点。
 
-- Windows 双击 `start.bat` 启动。已有 `data/processing-preview/workspaces` 且无显式配置或数据目录时使用 8001，详见 README。启动器会重试上次退出时仍在运行或排队且本次判定中断的任务。
+- Windows 双击 `start.bat` 启动。已有 `data/processing-preview/workspaces` 且无显式配置或数据目录时使用 28737，详见 README。启动器会重试上次退出时仍在运行或排队且本次判定中断的任务。
 - MOSS 补识别逐段放大降噪后合并为最长 5 分钟的正文，整数秒起始，至少 1 秒静音。支持按批复用响应和兼容旧版逐段断点，详见设计 06 §2.7。
 
 - 上传页默认预处理只勾降噪增强，后处理全选。按 06 §1 逐项继承，主流程、手动重处理均使用任务保存的处理选项，MOSS 未识别片段固定补跑。
@@ -121,16 +121,16 @@ AIVlogVoice/
 uv pip install -e .   # 已装好时无需重跑；重建环境用 README 的完整命令
 
 # 后端开发
-.venv/Scripts/python -m uvicorn backend.main:app --reload --port 8000
+.venv/Scripts/python -m uvicorn backend.main:app --reload --port 28736
 # 前端开发
-cd frontend && npm run dev          # Vite 5173，proxy /api -> 127.0.0.1:8000
+cd frontend && npm run dev          # Vite 28738，proxy /api -> 127.0.0.1:28736
 # 前端构建 + 单进程演示部署
 cd frontend && npm run build
-.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+.venv/Scripts/python -m uvicorn backend.main:app --host 127.0.0.1 --port 28736
 # 测试
 .venv/Scripts/python -m pytest tests/ -v
 # 无 GPU/模型联调
-AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 8000
+AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 28736
 # 可选：vLLM 跑 MOSS-Transcribe-Diarize（启动命令见 README.md「启动 vLLM 服务」）
 ```
 

@@ -140,12 +140,12 @@ def _cut(cfg, source, dst, start, end, rate, boost=False):
         if audio.channels == 1 and audio.samplerate == rate and end - start <= 30000:
             audio.seek(start * rate // 1000)
             samples = audio.read((end - start) * rate // 1000, dtype="float32")
-            sf.write(dst, enhance.boost_samples(samples, cfg) if boost else samples, rate)
+            sf.write(dst, enhance.boost_samples(samples, cfg) if boost else samples, rate, subtype="FLOAT")
             return
     ffmpeg_utils.cut_wav(cfg, source, dst, start_ms=start, end_ms=end, sample_rate=rate, channels=1)
     if boost:
         samples, _ = sf.read(dst, dtype="float32")
-        sf.write(dst, enhance.boost_samples(samples, cfg), rate)
+        sf.write(dst, enhance.boost_samples(samples, cfg), rate, subtype="FLOAT")
 
 
 def process_segment_audio(
