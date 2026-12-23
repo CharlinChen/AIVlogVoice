@@ -102,11 +102,12 @@ def test_recluster_preview_selective_and_all_accept(client):
     assert preview.content == ws.resolve_existing(original["segments"][2]["audio_file"]).read_bytes()
     apply_url = f"{path}/timeline/speaker_recluster/{operation['op_id']}/apply"
     stored = ws.read_operation(operation["op_id"])
-    audio_source = stored["result"].pop("audio_source")
-    ws.save_operation(stored)
-    assert client.post(apply_url, json={"accept_all": True}).status_code == 409
-    assert ws.read_result() == original
-    stored["result"]["audio_source"] = audio_source
+    for field in ("audio_source", "review_version"):
+        value = stored["result"].pop(field)
+        ws.save_operation(stored)
+        assert client.post(apply_url, json={"accept_all": True}).status_code == 409
+        assert ws.read_result() == original
+        stored["result"][field] = value
     ws.save_operation(stored)
     partial = client.post(apply_url, json={"segment_ids": ["seg_0003"]})
     assert partial.status_code == 200, partial.text
@@ -121,6 +122,22 @@ def test_recluster_preview_selective_and_all_accept(client):
         assert after["text"] == before["text"]
         assert ws.resolve_existing(after["audio_file"]).is_file()
         assert not ws.resolve(before["audio_file"]).exists()
+
+
+def test_recluster_keeps_weak_cross_speaker_changes_out_of_preview(client, monkeypatch):
+    ws = _seed_task(client, [
+        (500, "speaker_0", 220), (1000, "speaker_0", 220), (1500, "speaker_0", 220),
+        (2000, "speaker_1", 440), (2500, "speaker_1", 440), (3000, "speaker_1", 220),
+    ], output_frequencies=[220, 220, 220, 440, 440, 220])
+    from backend.pipeline import timeline
+
+    cluster = timeline.cluster_by_cosine
+    monkeypatch.setattr(timeline, "cluster_by_cosine", lambda vectors, _, **kwargs: cluster(vectors, 1, **kwargs))
+    operation = _run(client, ws, "speaker_recluster")
+    assert operation["status"] == "done", operation
+    assert [(change["segment_id"], change["to_speaker_id"]) for change in operation["result"]["changes"]] == [
+        ("seg_0006", "speaker_0"),
+    ]
 
 
 def test_optimize_rules_reprocess_only_changed_segments(client):

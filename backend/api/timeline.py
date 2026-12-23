@@ -12,7 +12,10 @@ from pydantic import BaseModel, Field
 from backend.api.deps import api_error, get_state, get_workspace, parse_reprocess_options
 from backend.api.tasks import validate_task_id_or_400
 from backend.pipeline.splitter import audio_rel_path
-from backend.pipeline.timeline import DEFAULT_SHORT_GAP_MS, MAX_SHORT_GAP_MS, OPTIMIZE, RECLUSTER, RECLUSTER_AUDIO_SOURCE
+from backend.pipeline.timeline import (
+    DEFAULT_SHORT_GAP_MS, MAX_SHORT_GAP_MS, OPTIMIZE, RECLUSTER,
+    RECLUSTER_AUDIO_SOURCE, RECLUSTER_REVIEW_VERSION,
+)
 from backend.processor.worker import JobKind, commit_rendered_result
 from backend.services.speakers import recompute_speaker_counts
 from backend.services.workspace import OP_ID_RE
@@ -80,8 +83,9 @@ def apply_speaker_changes(request: Request, task_id: str, op_id: str, selection:
         if op.get("status") != "done":
             raise api_error(409, "invalid_state", "重聚类还未完成。")
         review = op["result"]
-        if review.get("audio_source") != RECLUSTER_AUDIO_SOURCE:
-            raise api_error(409, "stale_review", "请用片段输出音频重新计算说话人。")
+        if (review.get("audio_source") != RECLUSTER_AUDIO_SOURCE
+                or review.get("review_version") != RECLUSTER_REVIEW_VERSION):
+            raise api_error(409, "stale_review", "说话人重聚类规则已更新，请重新计算。")
         changes = review["changes"]
         selected_ids = set(selection.segment_ids)
         accepted = set(review.get("accepted_ids") or [])

@@ -37,7 +37,7 @@ const { pause, playError, playingSegmentId } = useAudioPlayer()
 const isReview = computed(() => kind.value === 'speaker_recluster')
 const review = computed(() => {
   const result = isReview.value ? operation.value?.result as SpeakerReview | undefined : undefined
-  return result?.audio_source === 'output' ? result : undefined
+  return result?.audio_source === 'output' && result.review_version === 2 ? result : undefined
 })
 const summary = computed(() => !isReview.value ? operation.value?.result as OptimizationSummary | undefined : undefined)
 const pending = computed(() => {
@@ -142,7 +142,7 @@ function track(opId: string, replaceLegacy = false) {
           if (!isReview.value) emit('changed')
           else if (!review.value) {
             if (replaceLegacy) void start()
-            else error.value = '当前结果未使用输出音频，请重启服务后重试。'
+            else error.value = '当前结果来自旧版聚类，请重启服务后重试。'
           }
         }
         return
@@ -205,7 +205,7 @@ defineExpose({ open })
       <p role="status">
         已用输出音频分析 {{ review.analyzed }} 段语音<span v-if="review.skipped">，跳过 {{ review.skipped }} 段<span
           v-if="review.unavailable">（{{ review.unavailable }} 段输出音频缺失或无法读取）</span></span>。
-        {{ review.changes.length ? `剩余 ${pending.length} 处待确认` : '说话人分配无变化' }}。
+        {{ review.changes.length ? `剩余 ${pending.length} 处待确认` : '没有建议的说话人变更' }}。
       </p>
       <p v-if="playError" class="notice error" role="alert">{{ playError }}</p>
       <ul v-if="visibleChanges.length" class="changes">

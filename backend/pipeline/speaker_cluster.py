@@ -21,7 +21,8 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CHUNK_SIZE = 2048
+FUNASR_LONG_INPUT_SIZE = 2048
+DEFAULT_CHUNK_SIZE = FUNASR_LONG_INPUT_SIZE
 DEFAULT_SAMPLES_PER_SPEAKER = 10
 MIN_EMBEDDINGS_FOR_CLUSTERING = 20
 
@@ -30,6 +31,22 @@ def _to_numpy(X: Any) -> np.ndarray:
     if hasattr(X, "detach"):
         X = X.detach().cpu().numpy()
     return np.asarray(X, dtype=np.float32)
+
+
+def cluster_by_cosine(embeddings: np.ndarray, max_speakers: int, *, distance_threshold: float) -> np.ndarray:
+    """Average-linkage clustering capped at the configured speaker count."""
+    from scipy.cluster.hierarchy import cut_tree, fcluster, linkage
+    from scipy.spatial.distance import pdist
+
+    if len(embeddings) <= 1 or max_speakers == 1:
+        return np.zeros(len(embeddings), dtype=int)
+    distances = pdist(embeddings, metric="cosine")
+    distances[np.isnan(distances)] = 1.0  # A zero vector has no cosine similarity.
+    tree = linkage(distances, method="average")
+    labels = fcluster(tree, t=distance_threshold, criterion="distance")
+    if len(np.unique(labels)) > max_speakers:
+        labels = cut_tree(tree, n_clusters=max_speakers).ravel()
+    return labels
 
 
 class ChunkedSpeakerCluster:
@@ -55,8 +72,9 @@ class ChunkedSpeakerCluster:
         if n == 0:
             return np.zeros(0, dtype=int)
         if n <= self.chunk_size:
-            # Keep FunASR's original small-input path.
-            return self._funasr_small_path(Xnp, oracle_num)
+            if n < FUNASR_LONG_INPUT_SIZE:
+                return self._funasr_small_path(Xnp, oracle_num)
+            return self._cluster_group(Xnp, oracle_num)
         return self._chunked_label(Xnp, oracle_num)
 
     # -- internals ------------------------------------------------------
@@ -74,12 +92,12 @@ class ChunkedSpeakerCluster:
         from funasr.models.campplus.cluster_backend import KMeansCluster, SpectralCluster
 
         n = X.shape[0]
-        if n < MIN_EMBEDDINGS_FOR_CLUSTERING:
-            if oracle_num is not None and int(oracle_num) > 1 and n > 1:
-                return KMeansCluster()(X, min(int(oracle_num), n))
-            return np.zeros(n, dtype="int")
-        if oracle_num is not None and int(oracle_num) > 1:
+        if oracle_num == 1 or n <= 1:
+            return np.zeros(n, dtype=int)
+        if oracle_num is not None:
             labels = KMeansCluster()(X, min(int(oracle_num), n))
+        elif n < MIN_EMBEDDINGS_FOR_CLUSTERING:
+            return cluster_by_cosine(X, self.max_num_spks, distance_threshold=0.45)
         else:
             labels = SpectralCluster(max_num_spks=self.max_num_spks)(X)
         labels = np.asarray(labels, dtype=int)

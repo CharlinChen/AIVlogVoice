@@ -43,6 +43,23 @@ def test_chunked_cluster_small_input_uses_funasr_path_without_crashing():
     assert len(set(labels.tolist())) == 2
 
 
+def test_chunked_cluster_avoids_funasr_long_input_branch(monkeypatch):
+    cluster = ChunkedSpeakerCluster()
+    embeddings = np.zeros((2048, 16), dtype=np.float32)
+
+    def mark_path(X, oracle_num):
+        return np.ones(len(X), dtype=int)
+
+    monkeypatch.setattr(cluster, "_cluster_group", mark_path)
+    assert np.all(cluster(embeddings) == 1)
+
+
+def test_chunked_cluster_preserves_speakers_with_few_representatives():
+    embeddings = np.repeat(np.eye(2, dtype=np.float32), 32, axis=0)
+    cluster = ChunkedSpeakerCluster(chunk_size=32, samples_per_speaker=2)
+    np.testing.assert_array_equal(cluster(embeddings), np.repeat([0, 1], 32))
+
+
 def test_chunked_cluster_empty_and_tiny_inputs():
     cluster = ChunkedSpeakerCluster(max_num_spks=4)
     assert cluster(np.zeros((0, 16), dtype=np.float32)).shape == (0,)

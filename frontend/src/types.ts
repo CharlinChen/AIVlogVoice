@@ -152,6 +152,7 @@ export interface SpeakerReview {
   skipped: number
   unavailable: number
   audio_source?: 'output'
+  review_version?: number
   accepted_ids?: string[]
 }
 

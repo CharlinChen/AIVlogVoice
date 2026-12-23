@@ -9,6 +9,7 @@ import numpy as np
 import soundfile as sf
 
 from backend.pipeline import ffmpeg_utils
+from backend.pipeline.speaker_cluster import cluster_by_cosine
 from backend.services.workspace import Workspace, WorkspaceError
 
 RECLUSTER = "speaker_recluster"
@@ -18,6 +19,9 @@ DEFAULT_SHORT_GAP_MS = 500
 MAX_SHORT_GAP_MS = 2000
 MIN_SPEAKER_CLIP_MS = 100
 RECLUSTER_AUDIO_SOURCE = "output"
+RECLUSTER_REVIEW_VERSION = 2
+MIN_REASSIGNMENT_SIMILARITY = 0.55
+MIN_REASSIGNMENT_MARGIN = 0.10
 
 
 def active_timeline_operation(operations: list[dict]) -> bool:
@@ -61,19 +65,6 @@ def plan_optimized_segments(
     return optimized, changed
 
 
-def _cluster_labels(embeddings: list[np.ndarray], max_speakers: int) -> np.ndarray:
-    """Average-linkage agglomerative clustering with cosine distance."""
-    from scipy.cluster.hierarchy import cut_tree, fcluster, linkage
-
-    if len(embeddings) <= 1:
-        return np.zeros(len(embeddings), dtype=int)
-    tree = linkage(np.stack(embeddings), method="average", metric="cosine")
-    labels = fcluster(tree, t=0.45, criterion="distance")
-    if len(np.unique(labels)) > max_speakers:
-        labels = cut_tree(tree, n_clusters=max_speakers).ravel()
-    return labels
-
-
 def _match_speaker_ids(labels: np.ndarray, segments: list[dict], speakers: list[dict]) -> dict[int, str]:
     """Keep existing names where they maximize agreement with the new clusters."""
     from scipy.optimize import linear_sum_assignment
@@ -95,6 +86,30 @@ def _match_speaker_ids(labels: np.ndarray, segments: list[dict], speakers: list[
     return mapping
 
 
+def _speaker_reference_sums(embeddings: np.ndarray, segments: list[dict]) -> dict[str, np.ndarray]:
+    references: dict[str, np.ndarray] = {}
+    for embedding, segment in zip(embeddings, segments):
+        if speaker_id := segment.get("speaker_id"):
+            if speaker_id in references:
+                references[speaker_id] += embedding
+            else:
+                references[speaker_id] = embedding.copy()
+    return references
+
+
+def _supports_reassignment(embedding: np.ndarray, source: np.ndarray, target: np.ndarray) -> bool:
+    def similarity(reference: np.ndarray) -> float:
+        norm = np.linalg.norm(reference)
+        return float(embedding @ reference / norm) if norm > 1e-8 else 0.0
+
+    target_score = similarity(target)
+    # Exclude the candidate from its current speaker's reference.
+    return (
+        target_score >= MIN_REASSIGNMENT_SIMILARITY
+        and target_score - similarity(source - embedding) >= MIN_REASSIGNMENT_MARGIN
+    )
+
+
 def _read_speaker_sample(path: Path, duration_ms: int) -> np.ndarray:
     from scipy.signal import resample_poly
 
@@ -113,7 +128,7 @@ def propose_speakers(cfg, models, ws: Workspace, result: dict, temp_root: Path, 
     speech = [s for s in result["segments"] if s.get("kind") != "non_speech"]
     candidates = [s for s in speech if s["end_ms"] - s["start_ms"] >= MIN_SPEAKER_CLIP_MS]
     summary = {"changes": [], "analyzed": 0, "skipped": len(speech), "unavailable": 0,
-               "audio_source": RECLUSTER_AUDIO_SOURCE}
+               "audio_source": RECLUSTER_AUDIO_SOURCE, "review_version": RECLUSTER_REVIEW_VERSION}
     if not candidates:
         return summary
 
@@ -151,13 +166,23 @@ def propose_speakers(cfg, models, ws: Workspace, result: dict, temp_root: Path, 
     changes = []
     new_speaker_ids = []
     if analyzed:
-        labels = _cluster_labels(embeddings, max(1, int(profile["asr"].get("max_num_spks", 8))))
+        vectors = np.stack(embeddings)
+        labels = cluster_by_cosine(
+            vectors, max(1, int(profile["asr"].get("max_num_spks", 8))),
+            distance_threshold=0.45,
+        )
+        normalized = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+        references = _speaker_reference_sums(normalized, analyzed)
         speakers = result.get("speakers") or []
         mapping = _match_speaker_ids(labels, analyzed, speakers)
         new_speaker_ids = sorted(set(mapping.values()) - {s["speaker_id"] for s in speakers})
-        for label, segment in zip(labels, analyzed):
+        for label, segment, embedding in zip(labels, analyzed, normalized):
             proposed = mapping[int(label)]
-            if proposed != segment.get("speaker_id"):
+            current = segment.get("speaker_id")
+            if current in references and proposed != current and proposed in references:
+                if not _supports_reassignment(embedding, references[current], references[proposed]):
+                    continue
+            if proposed != current:
                 changes.append({
                     "segment_id": segment["segment_id"], "start_ms": segment["start_ms"],
                     "end_ms": segment["end_ms"], "text": segment.get("text", ""),
