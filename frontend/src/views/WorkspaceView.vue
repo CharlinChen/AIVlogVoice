@@ -2,12 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { exportTask, getResult, getTask } from '../api/tasks'
-import type { ResultData, TaskDetail } from '../types'
+import type { ResultData, TaskDetail, TimelineKind } from '../types'
 import { errorMessage } from '../api/client'
 import { formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
 import SegmentRow from '../components/SegmentRow.vue'
 import SpeakerFilter from '../components/SpeakerFilter.vue'
 import ProgressBar from '../components/ProgressBar.vue'
+import TimelineDialog from '../components/TimelineDialog.vue'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
 import { usePolling } from '../composables/usePolling'
 
@@ -23,9 +24,15 @@ const toast = ref<{ text: string; error?: boolean } | null>(null)
 const exporting = ref(false)
 const filterSpeaker = ref<string | null | undefined>(undefined)
 const tailDrafts = ref<Record<string, number>>({})
-const hasActiveOps = computed(() => (task.value?.operations || []).some(
+const timelineDialog = ref<InstanceType<typeof TimelineDialog> | null>(null)
+const activeOps = computed(() => (task.value?.operations || []).filter(
   (op) => op.status === 'queued' || op.status === 'running',
 ))
+const hasActiveOps = computed(() => activeOps.value.length > 0)
+
+function timelineDisabled(kind: TimelineKind) {
+  return !result.value || (hasActiveOps.value && !activeOps.value.some(op => op.kind === kind))
+}
 
 const { playingSegmentId, playError, pause } = useAudioPlayer()
 
@@ -57,6 +64,7 @@ function showToast(text: string, error = false) {
 
 async function loadTask(): Promise<boolean> {
   const wasProcessing = hasActiveOps.value
+  const previous = task.value
   try {
     task.value = await getTask(taskId.value)
     loadError.value = null
@@ -64,7 +72,11 @@ async function loadTask(): Promise<boolean> {
     loadError.value = errorMessage(err)
     throw err
   }
-  if (task.value.status === 'done' && (!result.value || (wasProcessing && !hasActiveOps.value))) {
+  const newOptimization = task.value.operations.some(op =>
+    op.kind === 'segment_optimize' && op.status === 'done'
+      && !previous?.operations.some(old => old.op_id === op.op_id && old.status === 'done'),
+  )
+  if (task.value.status === 'done' && (!result.value || (wasProcessing && !hasActiveOps.value) || newOptimization)) {
     await loadResult()
   }
   if (task.value.status === 'failed') {
@@ -72,7 +84,9 @@ async function loadTask(): Promise<boolean> {
     return false
   }
   // keep polling while task is not terminal or any operation is active
-  return task.value.status === 'queued' || task.value.status === 'running' || hasActiveOps.value
+  const keepPolling = task.value.status === 'queued' || task.value.status === 'running' || hasActiveOps.value
+  if (!keepPolling) stopPolling()
+  return keepPolling
 }
 
 async function loadResult() {
@@ -206,6 +220,12 @@ onBeforeUnmount(() => {
       <div v-if="task && task.status === 'done'" class="row toolbar">
         <SpeakerFilter v-if="result" v-model="speakerFilter" :speakers="result.speakers" />
         <button class="primary" :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
+        <button :disabled="timelineDisabled('speaker_recluster')" @click="timelineDialog?.open('speaker_recluster')">
+          说话人重聚类
+        </button>
+        <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
+          分段优化
+        </button>
       </div>
     </header>
 
@@ -262,6 +282,9 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
+    <TimelineDialog v-if="task?.status === 'done' && result" ref="timelineDialog" :key="taskId"
+                    :task-id="taskId" :task="task" :speakers="result.speakers"
+                    @started="polling.start()" @changed="loadResult()" />
     <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.text }}</div>
   </div>
 </template>

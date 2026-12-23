@@ -17,6 +17,7 @@ from backend.api import speakers as speakers_api
 from backend.api import operations as operations_api
 from backend.api import segments as segments_api
 from backend.api import moss as moss_api
+from backend.api import timeline as timeline_api
 from backend.config import Config, PROJECT_ROOT, ensure_runtime_dirs, load_config, setup_model_env
 from backend.pipeline.models import ModelCache
 from backend.services.task_queue import TaskQueue, repair_on_startup
@@ -100,6 +101,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.include_router(segments_api.router)
     app.include_router(operations_api.router)
     app.include_router(moss_api.router)
+    app.include_router(timeline_api.router)
 
     # ---------------- exception handlers ----------------
     @app.exception_handler(WorkspaceError)

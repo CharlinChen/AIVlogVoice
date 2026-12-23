@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getOperation, getPublicConfig, getSegment, getTask, listSpeakers, patchSegment, reprocessSegment } from '../api/tasks'
 import type {
-  AsrEngine, Operation, PublicConfig, Segment, SegmentEnhancement, SegmentReprocessOptions, Speaker, TaskDetail,
+  Operation, PublicConfig, Segment, SegmentReprocessOptions, Speaker, TaskDetail,
 } from '../types'
 import { ApiError, errorMessage } from '../api/client'
 import { formatDurationMs, SPEAKER_ID_RE, speakerDisplay, STATUS_LABEL } from '../utils/format'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
 import ProgressBar from '../components/ProgressBar.vue'
+import ReprocessOptionsFields from '../components/ReprocessOptionsFields.vue'
+import { reprocessFormOptions, reprocessPayload } from '../utils/reprocessOptions'
 
 const route = useRoute()
 const router = useRouter()
@@ -32,15 +34,7 @@ const customSpeaker = ref('')
 const startMs = ref<number>(0)
 const endMs = ref<number>(0)
 const tailExtension = ref(0)
-const effects = [
-  { key: 'enhance', name: '降噪 + 人声增强' },
-  { key: 'sr', name: '超分辨率' },
-  { key: 'loudness', name: '响度归一化' },
-] as const
-const pre = reactive({ enhance: true, sr: false, loudness: false })
-const post = reactive({ enhance: true, sr: false, loudness: true })
-const asrEngine = ref<AsrEngine>('funasr')
-const enhancement = ref<SegmentEnhancement | null>(null)
+const processing = ref<SegmentReprocessOptions>({})
 
 const saving = ref(false)
 const op = ref<Operation | null>(null)
@@ -100,17 +94,7 @@ function discardTailExtension() {
 }
 
 function fillProcessingForm(seg: Segment, cfg: PublicConfig) {
-  const options = seg.reprocess_options
-  enhancement.value = cfg.segment_enhancement
-    ? { ...cfg.segment_enhancement.defaults, ...seg.reprocess_options?.enhancement }
-    : null
-  pre.enhance = options?.pre_enhance ?? true
-  pre.sr = options?.pre_sr ?? false
-  pre.loudness = options?.pre_loudness ?? false
-  post.enhance = options?.post_enhance ?? true
-  post.sr = options?.post_sr ?? false
-  post.loudness = options?.post_loudness ?? true
-  asrEngine.value = options?.asr_engine ?? 'funasr'
+  processing.value = reprocessFormOptions(cfg, seg.reprocess_options)
 }
 
 async function loadAll() {
@@ -221,19 +205,11 @@ async function onReprocess() {
   opError.value = null
   reprocessing.value = true
   try {
-    const options: SegmentReprocessOptions = { asr_engine: asrEngine.value }
-    for (const { key } of effects) {
-      options[`pre_${key}`] = pre[key]
-      options[`post_${key}`] = pre[key] || post[key]
-    }
-    if (enhancement.value && (pre.enhance || post.enhance)) {
-      options.enhancement = { ...enhancement.value }
-    }
     const res = await reprocessSegment(taskId.value, segmentId.value, {
       start_ms: startMs.value,
       end_ms: endMs.value,
       tail_extension_ms: tailExtension.value || undefined,
-      options,
+      options: reprocessPayload(processing.value),
     })
     pollOperation(res.op_id)
   } catch (err) {
@@ -398,71 +374,10 @@ onBeforeUnmount(() => {
             原始音频总长 {{ totalDuration }} ms；单片段最长 {{ maxSegmentMs }} ms，微调外扩上限 ±{{ maxExpandMs }} ms
           </div>
         </div>
-        <fieldset :disabled="busy">
-          <legend>预处理（识别前）</legend>
-          <div class="row wrap">
-            <label v-for="{ key, name } in effects" :key="key">
-              <input v-model="pre[key]" type="checkbox" /> {{ name }}
-            </label>
-          </div>
-        </fieldset>
-        <fieldset :disabled="busy">
-          <legend>后处理（生成音频）</legend>
-          <div class="row wrap">
-            <label v-for="{ key, name } in effects" :key="key" :title="pre[key] ? '已在预处理完成' : undefined">
-              <input type="checkbox" :checked="pre[key] || post[key]" :disabled="pre[key]"
-                     @change="post[key] = ($event.target as HTMLInputElement).checked" /> {{ name }}
-            </label>
-          </div>
-        </fieldset>
-        <details v-if="enhancement && config?.segment_enhancement && (pre.enhance || post.enhance)"
-                 class="enhancement-details" open>
-          <summary>降噪设置</summary>
-          <fieldset :disabled="busy" aria-label="降噪设置">
-            <div class="enhancement-grid">
-              <div>
-                <label for="enhancement-model">降噪模型</label>
-                <select id="enhancement-model" v-model="enhancement.model">
-                  <option v-for="model in config.segment_enhancement.models" :key="model" :value="model">
-                    {{ model }}
-                  </option>
-                </select>
-              </div>
-              <div>
-                <label for="enhancement-chunk-ms">分块长度（ms）</label>
-                <input id="enhancement-chunk-ms" v-model.number="enhancement.chunk_ms" type="number"
-                       min="1000" max="60000" step="1" />
-              </div>
-              <div>
-                <label for="enhancement-overlap-ms">相邻块重叠（ms）</label>
-                <input id="enhancement-overlap-ms" v-model.number="enhancement.overlap_ms" type="number"
-                       min="0" :max="Math.floor(enhancement.chunk_ms / 2)" step="1" />
-              </div>
-              <div>
-                <label for="enhancement-gain">降噪前最大增益（dB）</label>
-                <input id="enhancement-gain" v-model.number="enhancement.max_gain_db" type="number"
-                       min="0" max="24" step="0.1" />
-              </div>
-              <div>
-                <label for="enhancement-peak">放大目标峰值（dBFS）</label>
-                <input id="enhancement-peak" v-model.number="enhancement.peak_dbfs" type="number"
-                       min="-60" max="0" step="0.1" :disabled="!enhancement.max_gain_db" />
-              </div>
-            </div>
-            <p class="muted small enhancement-hint">设置仅用于当前片段。最大增益为 0 时跳过降噪前放大。</p>
-          </fieldset>
-        </details>
-        <div class="row wrap">
-          <label for="asr-engine">ASR 方案</label>
-          <select id="asr-engine" v-model="asrEngine" :disabled="busy">
-            <option value="funasr">VAD+ASR（FunASR）</option>
-            <option value="moss" :disabled="config?.moss?.available === false">MOSS（MOSS-Transcribe-Diarize）</option>
-          </select>
-          <span v-if="config?.moss?.available === false" class="muted small">{{ config.moss.unavailable_reason }}</span>
-        </div>
+        <ReprocessOptionsFields v-model="processing" :config="config" :disabled="busy" />
         <div class="row">
           <button class="primary"
-                  :disabled="busy || !config?.segment_reprocess_options || (asrEngine === 'moss' && config?.moss?.available === false)"
+                  :disabled="busy || !config?.segment_reprocess_options || (processing.asr_engine === 'moss' && config?.moss?.available === false)"
                   @click="onReprocess">
             {{ reprocessing ? '重新处理中…' : '从原始录音重新处理' }}
           </button>
@@ -552,39 +467,6 @@ textarea {
 }
 .reprocess-card {
   border-color: #bfdbfe;
-}
-.reprocess-card fieldset {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  margin: 0;
-  padding: 8px 12px;
-}
-.reprocess-card fieldset label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.enhancement-details summary {
-  cursor: pointer;
-}
-.enhancement-details fieldset {
-  margin-top: 8px;
-  min-width: 0;
-}
-.enhancement-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
-  gap: 12px;
-}
-.enhancement-grid input,
-.enhancement-grid select {
-  display: block;
-  margin-top: 4px;
-  min-width: 0;
-  width: 100%;
-}
-.enhancement-hint {
-  margin: 8px 0 0;
 }
 .meta-grid {
   display: grid;

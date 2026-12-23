@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 
 from backend.api.deps import api_error, get_state, get_workspace
 from backend.api.tasks import validate_speaker_id_raw, validate_task_id_or_400
+from backend.pipeline.timeline import active_timeline_operation
 from backend.services.speakers import default_display_name, ensure_speaker
 
 router = APIRouter(prefix="/api")
@@ -32,6 +33,8 @@ def create_speaker(request: Request, task_id: str, body: dict[str, Any]) -> dict
     speaker_id = validate_speaker_id_raw(body.get("speaker_id"))
     display_name = body.get("display_name")
     with state.manager.lock_for(task_id):
+        if active_timeline_operation(ws.list_operations()):
+            raise api_error(409, "task_active", "请等待批量操作完成。")
         result = ws.read_result()
         if not isinstance(result, dict):
             raise api_error(404, "result_not_ready", "result is not ready yet")
@@ -55,6 +58,8 @@ def patch_speaker(request: Request, task_id: str, speaker_id: str, body: dict[st
     ws = get_workspace(state, task_id)
     speaker_id = validate_speaker_id_raw(speaker_id)
     with state.manager.lock_for(task_id):
+        if active_timeline_operation(ws.list_operations()):
+            raise api_error(409, "task_active", "请等待批量操作完成。")
         result = ws.read_result()
         if not isinstance(result, dict):
             raise api_error(404, "result_not_ready", "result is not ready yet")

@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import shutil
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -907,11 +908,19 @@ def join_segment_texts(texts: list[str]) -> str:
 
 
 def transcribe_clip_moss(cfg: Config, wav_16k: Path, *, duration_ms: int | None = None) -> dict[str, Any]:
-    """Transcribe one short clip with MOSS (no reference audio, default prompt)."""
+    """Transcribe a clip without speaker references, chunking long merged clips."""
     if duration_ms is None:
         info = sf.info(str(wav_16k))
         duration_ms = int(round(info.frames / float(info.samplerate) * 1000.0))
-    chunk = {"index": 0, "start_ms": 0, "end_ms": int(duration_ms), "ref_total_ms": 0, "ref_count": 0}
+    moss = _moss_cfg(cfg)
+    budget = max(1, min(DEFAULT_CHUNK_MS, int(moss.get("chunk_ms", DEFAULT_CHUNK_MS))))
+    overlap = max(0, min(int(moss.get("overlap_ms", DEFAULT_OVERLAP_MS)), budget // 4))
+    # The planner can absorb a final tail of up to one overlap.
+    chunks = plan_chunks(duration_ms, budget - overlap, overlap) if duration_ms > budget else [
+        {"index": 0, "start_ms": 0, "end_ms": int(duration_ms)}
+    ]
+    for chunk in chunks:
+        chunk.update(ref_total_ms=0, ref_count=0)
     if cfg.fake_models:
         base_url = "fake://moss"
     else:
@@ -919,9 +928,21 @@ def transcribe_clip_moss(cfg: Config, wav_16k: Path, *, duration_ms: int | None 
             base_url = get_vllm_manager(cfg).ensure_running()
         except MossServerError as exc:
             raise PipelineError("reprocess", f"moss_start_failed: {exc}") from exc
-    response = transcribe_chunk(cfg, base_url, chunk, wav_16k, prompt=None)
-    raw = parse_moss_response(response)
-    text = join_segment_texts([s["text"] for s in raw])
+    if len(chunks) == 1:
+        response = transcribe_chunk(cfg, base_url, chunks[0], wav_16k, prompt=None)
+        segments = parse_moss_response(response)
+    else:
+        per_chunk = []
+        with tempfile.TemporaryDirectory(prefix="moss-clip-", dir=wav_16k.parent) as tmp:
+            cut = Path(tmp) / "chunk.wav"
+            for chunk in chunks:
+                _write_chunk_wav(cut, wav_16k, prefix=np.empty(0, dtype=np.float32),
+                                 start_ms=chunk["start_ms"], end_ms=chunk["end_ms"])
+                response = transcribe_chunk(cfg, base_url, chunk, cut, prompt=None)
+                per_chunk.append(convert_chunk_segments(parse_moss_response(response), {},
+                                                        chunk_start_ms=chunk["start_ms"], ref_total_ms=0))
+        segments = merge_chunk_segments(chunks, per_chunk)
+    text = join_segment_texts([s["text"] for s in segments])
     return {
         "text": text,
         "confidence": None,

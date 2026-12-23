@@ -247,6 +247,7 @@ class ModelCache:
         self._clearvoice_order: list[tuple[str, str, int]] = []
         self._funasr: dict[tuple[Any, ...], Any] = {}
         self._vad: dict[tuple[str, str], Any] = {}
+        self._speaker: tuple[tuple[str, str], Any] | None = None
         self.max_clearvoice = 2
         self.max_funasr = 2
 
@@ -345,6 +346,19 @@ class ModelCache:
             self._funasr[key] = model
             return model
 
+    def speaker_encoder(self, profile: dict[str, Any]) -> Any:
+        from backend.config import setup_model_env
+
+        asr = profile["asr"]
+        key = (str(asr.get("spk_model") or "cam++"), str(asr.get("device") or "cuda:0"))
+        with self._lock:
+            if self._speaker is None or self._speaker[0] != key:
+                setup_model_env(self.cfg)
+                from funasr import AutoModel
+
+                self._speaker = (key, AutoModel(model=key[0], device=key[1], disable_update=True))
+            return self._speaker[1]
+
     def vad_model(self, profile: dict[str, Any]) -> Any:
         asr = profile.get("asr", {})
         vad_name = str(asr.get("vad_model") or "fsmn-vad")
@@ -373,6 +387,7 @@ class ModelCache:
             self._clearvoice_order.clear()
             self._funasr.clear()
             self._vad.clear()
+            self._speaker = None
         _release_gpu()
 
 

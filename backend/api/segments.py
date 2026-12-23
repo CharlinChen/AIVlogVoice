@@ -10,13 +10,12 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
-from backend.api.deps import api_error, get_state, get_workspace
+from backend.api.deps import api_error, get_state, get_workspace, parse_reprocess_options
 from backend.api.tasks import validate_task_id_or_400
 from backend.pipeline import ffmpeg_utils
-from backend.pipeline.options import InvalidOption, parse_upload_options, resolve_task_options
-from backend.pipeline.reprocess import TAIL_STEP_MS, parse_segment_enhance, validate_reprocess_bounds, validate_tail_extension
+from backend.pipeline.reprocess import TAIL_STEP_MS, validate_reprocess_bounds, validate_tail_extension
+from backend.pipeline.timeline import active_timeline_operation
 from backend.services.speakers import apply_segment_edit
-from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
     WorkspaceError,
     validate_result,
@@ -43,11 +42,12 @@ def _find_segment(result: dict[str, Any], segment_id: str) -> dict[str, Any]:
     raise api_error(404, "not_found", "segment not found")
 
 
-def _has_active_reprocess(ws, task_id: str, segment_id: str) -> bool:
-    for op in ws.list_operations():
-        if op.get("segment_id") == segment_id and op.get("status") in {"queued", "running"}:
-            return True
-    return False
+def _has_active_reprocess(ws, segment_id: str) -> bool:
+    operations = ws.list_operations()
+    return active_timeline_operation(operations) or any(
+        op.get("segment_id") == segment_id and op.get("status") in {"queued", "running"}
+        for op in operations
+    )
 
 
 @router.get("/{segment_id}")
@@ -138,7 +138,7 @@ def patch_segment(request: Request, task_id: str, segment_id: str, body: dict[st
         except WorkspaceError as exc:
             raise api_error(exc.status_code, exc.code, exc.message) from exc
     with state.manager.lock_for(task_id):
-        if _has_active_reprocess(ws, task_id, segment_id):
+        if _has_active_reprocess(ws, segment_id):
             raise api_error(409, "segment_locked", "该片段正在重新处理，请稍后再试")
         result = ws.read_result()
         if not isinstance(result, dict):
@@ -174,7 +174,7 @@ def reprocess_segment(request: Request, task_id: str, segment_id: str, body: dic
         if not isinstance(result, dict):
             raise api_error(404, "result_not_ready", "result is not ready yet")
         seg = _find_segment(result, segment_id)
-        if _has_active_reprocess(ws, task_id, segment_id):
+        if _has_active_reprocess(ws, segment_id):
             raise api_error(409, "segment_locked", "该片段正在重新处理，请稍后再试")
         start_ms = body.get("start_ms", seg["start_ms"])
         end_ms = body.get("end_ms", seg["end_ms"])
@@ -194,32 +194,7 @@ def reprocess_segment(request: Request, task_id: str, segment_id: str, body: dic
                 validate_tail_extension(result, seg, start_ms, end_ms, extension)
             except WorkspaceError as exc:
                 raise api_error(exc.status_code, exc.code, exc.message) from exc
-        options = None
-        if "options" in body:
-            raw = body["options"]
-            if not isinstance(raw, dict):
-                raise api_error(400, "invalid_option", "options must be an object")
-            profile = state.cfg.profile()
-            defaults = resolve_task_options(ws.read_task(), profile)
-            if "pre_enhance" not in defaults:
-                defaults.update(
-                    pre_enhance=defaults["enhance"] and bool(profile["enhance"].get("enabled")),
-                    post_sr=bool(profile["sr"].get("enabled", True)),
-                    post_loudness=bool(state.cfg.loudness.get("enabled", True)),
-                )
-            requested = {**defaults, **raw}
-            try:
-                options = parse_upload_options(
-                    profile, asr_engine_raw=requested["asr_engine"], processing=requested,
-                )
-                if "enhancement" in raw:
-                    options["enhancement"] = parse_segment_enhance(raw["enhancement"])
-            except InvalidOption as exc:
-                raise api_error(400, "invalid_option", str(exc)) from exc
-            if options["asr_engine"] == "moss":
-                ok, reason = moss_available(state.cfg)
-                if not ok:
-                    raise api_error(400, "moss_unavailable", reason)
+        options = parse_reprocess_options(state, ws, body["options"]) if "options" in body else None
         now = time.time()
         op_id = f"op_{int(now)}_{time.strftime('%H%M%S', time.localtime(now))[-6:]}_{__import__('uuid').uuid4().hex[:6]}"
         op = {

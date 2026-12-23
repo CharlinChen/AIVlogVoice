@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 class JobKind(str, Enum):
     MAIN = "main"
     SEGMENT_REPROCESS = "segment_reprocess"
+    TIMELINE = "timeline"
 
 
 @dataclass(order=True)
@@ -325,7 +326,29 @@ def _commit_reprocess(
     recompute_speaker_counts(new_result)
     new_result["updated_at"] = now
 
-    old_files = [s.get("audio_file") for s in result.get("segments") or []]
+    commit_rendered_result(ws, result, new_result, rendered)
+    update_op(
+        status="done",
+        stage="done",
+        progress=100.0,
+        result={
+            "text": seg["text"],
+            "kind": seg["kind"],
+            "confidence": seg["confidence"],
+            "gain_db": seg["gain_db"],
+            "start_ms": seg["start_ms"],
+            "end_ms": seg["end_ms"],
+        },
+    )
+    ws.append_task_event("reprocess", "done", f"{segment_id}")
+
+
+def commit_rendered_result(
+    ws: Workspace, result: dict, new_result: dict, rendered: list[tuple[Path, dict]],
+    *, verify_all_audio: bool = True,
+) -> None:
+    """Install staged audio and save the result under the task lock."""
+    old_files = {s.get("audio_file") for s in result.get("segments") or []}
     # Commit with backup: copy new files next to targets, save result.json, then
     # remove backups and stale files. On any failure restore the old files and
     # leave result.json untouched.
@@ -346,7 +369,8 @@ def _commit_reprocess(
             staged.append(new_tmp)
             shutil.copyfile(tmp_mp3, new_tmp)
             os.replace(new_tmp, dst)
-        final_issues = validate_result(new_result, ws)
+        audio_required_for = None if verify_all_audio else {segment["segment_id"] for _, segment in rendered}
+        final_issues = validate_result(new_result, ws, audio_required_for=audio_required_for)
         if final_issues:
             raise PipelineError("validate", "; ".join(final_issues[:5]))
         ws.save_result(new_result)
@@ -379,20 +403,6 @@ def _commit_reprocess(
                     p.unlink()
             except Exception:  # noqa: BLE001
                 pass
-    update_op(
-        status="done",
-        stage="done",
-        progress=100.0,
-        result={
-            "text": seg["text"],
-            "kind": seg["kind"],
-            "confidence": seg["confidence"],
-            "gain_db": seg["gain_db"],
-            "start_ms": seg["start_ms"],
-            "end_ms": seg["end_ms"],
-        },
-    )
-    ws.append_task_event("reprocess", "done", f"{segment_id}")
 
 
 def _clone_result(result: dict[str, Any]) -> dict[str, Any]:

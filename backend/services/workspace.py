@@ -18,6 +18,9 @@ SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 EXPORT_FILE_RE = re.compile(r"^export_[0-9]{8}_[0-9]{6}\.json$")
 OP_ID_RE = re.compile(r"^op_[0-9A-Za-z_\-]+$")
 MAX_EVENTS = 100
+# Multiple Workspace instances can poll the same operation while the worker
+# replaces its status file. Windows can reject an open during that replacement.
+_operation_io_lock = threading.Lock()
 
 
 class WorkspaceError(Exception):
@@ -210,19 +213,22 @@ class Workspace:
         return self.operations_dir / f"{op_id}.json"
 
     def save_operation(self, op: dict[str, Any]) -> None:
-        op["updated_at"] = time.time()
-        write_json_atomic(self.operation_path(op["op_id"]), op)
+        with _operation_io_lock:
+            op["updated_at"] = time.time()
+            write_json_atomic(self.operation_path(op["op_id"]), op)
 
     def read_operation(self, op_id: str) -> dict[str, Any] | None:
-        return read_json(self.operation_path(op_id), None)
+        with _operation_io_lock:
+            return read_json(self.operation_path(op_id), None)
 
     def list_operations(self) -> list[dict[str, Any]]:
         ops: list[dict[str, Any]] = []
-        if self.operations_dir.is_dir():
-            for p in sorted(self.operations_dir.glob("op_*.json")):
-                data = read_json(p, None)
-                if isinstance(data, dict) and data.get("op_id"):
-                    ops.append(data)
+        with _operation_io_lock:
+            if self.operations_dir.is_dir():
+                for p in sorted(self.operations_dir.glob("op_*.json")):
+                    data = read_json(p, None)
+                    if isinstance(data, dict) and data.get("op_id"):
+                        ops.append(data)
         ops.sort(key=lambda o: o.get("created_at", 0))
         return ops
 
@@ -296,7 +302,9 @@ class WorkspaceManager:
 # -- result validation --------------------------------------------------
 
 
-def validate_result(result: dict[str, Any], ws: Workspace | None = None) -> list[str]:
+def validate_result(
+    result: dict[str, Any], ws: Workspace | None = None, *, audio_required_for: set[str] | None = None,
+) -> list[str]:
     """Validate continuity invariants and (optionally) workspace file consistency.
 
     Returns a list of warning/error strings; empty means valid (see docs/design/04 §4).
@@ -360,7 +368,7 @@ def validate_result(result: dict[str, Any], ws: Workspace | None = None) -> list
             if audio_file:
                 try:
                     path = ws.resolve(audio_file)
-                    if not path.is_file():
+                    if (audio_required_for is None or seg.get("segment_id") in audio_required_for) and not path.is_file():
                         issues.append(
                             f"segment {seg.get('segment_id')} audio_file missing: {audio_file}"
                         )

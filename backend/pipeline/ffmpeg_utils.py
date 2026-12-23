@@ -148,10 +148,16 @@ def cut_wav(
     """Cut [start_ms, end_ms) into a float WAV, sample-accurate via atrim."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".tmp" + dst.suffix)
-    start_s = start_ms / 1000.0
-    end_s = end_ms / 1000.0
+    # Seek within WAV inputs before trimming so batch cuts near the end do not
+    # repeatedly decode the full recording. WAV starts at timestamp zero.
+    seek_ms = max(0, start_ms - 1000) if src.suffix.lower() == ".wav" else 0
+    start_s = (start_ms - seek_ms) / 1000.0
+    end_s = (end_ms - seek_ms) / 1000.0
     filters = [f"atrim=start={start_s:.6f}:end={end_s:.6f}", "asetpts=PTS-STARTPTS"]
-    args: list[str] = ["-y", "-i", str(src), "-vn", "-map", "0:a:0"]
+    args = ["-y"]
+    if seek_ms:
+        args += ["-ss", f"{seek_ms / 1000.0:.3f}"]
+    args += ["-i", str(src), "-vn", "-map", "0:a:0"]
     if sample_rate:
         args += ["-ar", str(sample_rate)]
     if channels is not None:

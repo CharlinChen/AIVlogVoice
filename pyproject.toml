@@ -15,6 +15,7 @@ dependencies = [
     "torchaudio==2.11.1",
     "transformers==5.25.1",
     "numpy==1.26.4",
+    "scipy==1.17.1",
     "soundfile==0.12.1",
 ]
 

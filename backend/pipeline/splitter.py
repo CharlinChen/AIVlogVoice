@@ -220,6 +220,7 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
     keys = {}
     cpu, gpu = [], []
     expected = set()
+    destinations: dict[str, Path] = {}
 
     def inputs(seg):
         source, start, end = seg.get("_recovered_audio", (source_wav, seg["start_ms"], seg["end_ms"]))
@@ -227,7 +228,7 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
         return source, start, end, steps
 
     def dest(seg):
-        return ws.resolve(audio_rel_path(seg.get("speaker_id"), seg["segment_id"]))
+        return destinations[seg["segment_id"]]
 
     def stamp(path):
         info = path.stat()
@@ -246,7 +247,9 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
     for seg in segments:
         source, start, end, steps = inputs(seg)
         sid = seg["segment_id"]
-        path = dest(seg)
+        # Resolve workspace paths before workers start creating output folders.
+        path = ws.resolve(audio_rel_path(seg.get("speaker_id"), sid))
+        destinations[sid] = path
         expected.add(path)
         key = [state.get("split_fingerprint"), ws.rel(source), stamp(source), start, end,
                seg["start_ms"], seg["end_ms"], seg["kind"], seg.get("speaker_id"), steps]
@@ -270,7 +273,7 @@ def run_split(ws: Workspace, progress: ProgressReporter, cfg: Config, state: dic
         return process_segment_audio(
             cfg, ws, models, profile, source, segment_id=seg["segment_id"],
             start_ms=start, end_ms=end, kind=seg["kind"], speaker_id=seg.get("speaker_id"),
-            already_enhanced="_recovered_audio" in seg, steps=steps,
+            out_path=dest(seg), already_enhanced="_recovered_audio" in seg, steps=steps,
         )
 
     def prepare(seg):

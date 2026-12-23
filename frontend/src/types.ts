@@ -3,6 +3,7 @@
 export type SegmentKind = 'speech' | 'low_confidence' | 'non_speech'
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted'
 export type OperationStatus = 'queued' | 'running' | 'done' | 'failed'
+export type TimelineKind = 'speaker_recluster' | 'segment_optimize'
 
 export interface Segment {
   segment_id: string
@@ -60,7 +61,8 @@ export interface ResultData {
 
 export interface OperationRef {
   op_id: string
-  segment_id: string
+  segment_id: string | null
+  kind?: 'segment_reprocess' | TimelineKind
   status: OperationStatus
   stage: string | null
   progress?: number
@@ -125,24 +127,51 @@ export interface TaskDetail extends TaskSummary {
   operations: OperationRef[]
 }
 
-export interface Operation {
+interface ClipOperationResult {
+  text?: string
+  kind?: SegmentKind
+  confidence?: number | null
+  gain_db?: number
+  start_ms?: number
+  end_ms?: number
+}
+
+export interface SpeakerChange {
+  segment_id: string
+  start_ms: number
+  end_ms: number
+  text: string
+  from_speaker_id: string | null
+  to_speaker_id: string
+  file_rev: number
+}
+
+export interface SpeakerReview {
+  changes: SpeakerChange[]
+  analyzed: number
+  skipped: number
+  unavailable: number
+  audio_source?: 'output'
+  accepted_ids?: string[]
+}
+
+export interface OptimizationSummary {
+  changed_segments: number
+  removed_segments: number
+}
+
+export interface Operation<Result = ClipOperationResult> {
   op_id: string
   task_id: string
-  segment_id: string
+  segment_id: string | null
   status: OperationStatus
   stage: string | null
   progress: number
+  message?: string | null
   start_ms?: number
   end_ms?: number
   error?: ApiErrorBody | null
-  result?: {
-    text?: string
-    kind?: SegmentKind
-    confidence?: number | null
-    gain_db?: number
-    start_ms?: number
-    end_ms?: number
-  } | null
+  result?: Result | null
   created_at: number
   updated_at: number
 }

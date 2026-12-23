@@ -9,6 +9,7 @@ from typing import Any
 
 from backend.config import Config
 from backend.pipeline.models import ModelCache
+from backend.processor.timeline import run_timeline_job
 from backend.processor.worker import Job, JobKind, WorkerContext, run_main_job, run_segment_reprocess_job
 from backend.services.cleanup import repair_interrupted_tasks
 from backend.services.workspace import WorkspaceManager
@@ -64,7 +65,7 @@ class TaskQueue:
     def enqueue(self, kind: JobKind, task_id: str, payload: dict[str, Any] | None = None) -> Job:
         if self._queue.qsize() >= self.max_pending:
             raise queue.Full("queue full")
-        priority = PRIORITY_REPROCESS if kind == JobKind.SEGMENT_REPROCESS else PRIORITY_MAIN
+        priority = PRIORITY_MAIN if kind == JobKind.MAIN else PRIORITY_REPROCESS
         job = Job(
             priority=priority,
             seq=self._next_seq(),
@@ -93,6 +94,8 @@ class TaskQueue:
             try:
                 if job.kind == JobKind.SEGMENT_REPROCESS:
                     run_segment_reprocess_job(job, self.ctx)
+                elif job.kind == JobKind.TIMELINE:
+                    run_timeline_job(job, self.ctx)
                 else:
                     run_main_job(job, self.ctx)
             except Exception:  # noqa: BLE001

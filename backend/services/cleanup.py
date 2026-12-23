@@ -40,13 +40,11 @@ def repair_interrupted_tasks(manager: WorkspaceManager) -> int:
                 }
             )
             write_json_atomic(ws.progress_path, progress)
-            # also mark running operations interrupted
-            for op in ws.list_operations():
-                if op.get("status") in {"queued", "running"}:
-                    op["status"] = "failed"
-                    op["error"] = {"stage": op.get("stage"), "message": "server_restart", "time": now}
-                    op["updated_at"] = now
-                    ws.save_operation(op)
             repaired += 1
             logger.info("task %s marked interrupted (server restart)", task_id)
+        for op in ws.list_operations():
+            if op.get("status") in {"queued", "running"}:
+                op["status"] = "failed"
+                op["error"] = {"stage": op.get("stage"), "message": "服务重启，操作中断。", "time": time.time()}
+                ws.save_operation(op)
     return repaired

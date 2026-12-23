@@ -7,6 +7,8 @@ import type {
   Segment,
   SegmentReprocessOptions,
   Speaker,
+  SpeakerReview,
+  TimelineKind,
   TaskDetail,
   TaskSummary,
   TaskOptions,
@@ -113,6 +115,21 @@ export function reprocessSegment(taskId: string, segmentId: string, body: {
   })
 }
 
-export function getOperation(opId: string): Promise<Operation> {
+export function getOperation<Result = NonNullable<Operation['result']>>(opId: string): Promise<Operation<Result>> {
   return apiFetch(`/api/operations/${encodeURIComponent(opId)}`)
+}
+
+export function startTimelineJob(
+  taskId: string, kind: TimelineKind, body?: { options: SegmentReprocessOptions; short_gap_ms: number },
+): Promise<{ op_id: string }> {
+  return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/timeline/${kind}`, {
+    method: 'POST', body: body ? JSON.stringify(body) : undefined,
+  })
+}
+
+export function applySpeakerChanges(taskId: string, opId: string, segmentIds: string[], all: boolean):
+Promise<{ accepted: number; result: SpeakerReview }> {
+  return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/timeline/speaker_recluster/${encodeURIComponent(opId)}/apply`, {
+    method: 'POST', body: JSON.stringify({ segment_ids: segmentIds, accept_all: all }),
+  })
 }

@@ -69,6 +69,7 @@ def _task_detail(state: AppState, ws: Workspace) -> dict[str, Any]:
             {
                 "op_id": op.get("op_id"),
                 "segment_id": op.get("segment_id"),
+                "kind": op.get("kind"),
                 "status": op.get("status"),
                 "stage": op.get("stage"),
                 "progress": op.get("progress"),

@@ -10,8 +10,11 @@ from fastapi import HTTPException, Request
 
 from backend.config import Config
 from backend.pipeline.models import ModelCache
+from backend.pipeline.options import InvalidOption, parse_upload_options, resolve_task_options
+from backend.pipeline.reprocess import parse_segment_enhance
 from backend.services.progress import get_memory_progress
 from backend.services.task_queue import TaskQueue
+from backend.services.vllm_server import moss_available
 from backend.services.workspace import Workspace, WorkspaceManager
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,31 @@ def get_workspace(state: AppState, task_id: str) -> Workspace:
         if isinstance(exc, WorkspaceError):
             raise api_error(exc.status_code, exc.code, exc.message) from exc
         raise
+
+
+def parse_reprocess_options(state: AppState, ws: Workspace, raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise api_error(400, "invalid_option", "options must be an object")
+    profile = state.cfg.profile()
+    defaults = resolve_task_options(ws.read_task(), profile)
+    if "pre_enhance" not in defaults:
+        defaults.update(
+            pre_enhance=defaults["enhance"] and bool(profile["enhance"].get("enabled")),
+            post_sr=bool(profile["sr"].get("enabled", True)),
+            post_loudness=bool(state.cfg.loudness.get("enabled", True)),
+        )
+    requested = {**defaults, **raw}
+    try:
+        options = parse_upload_options(profile, asr_engine_raw=requested["asr_engine"], processing=requested)
+        if "enhancement" in raw:
+            options["enhancement"] = parse_segment_enhance(raw["enhancement"])
+    except InvalidOption as exc:
+        raise api_error(400, "invalid_option", str(exc)) from exc
+    if options["asr_engine"] == "moss":
+        ok, reason = moss_available(state.cfg)
+        if not ok:
+            raise api_error(400, "moss_unavailable", reason)
+    return options
 
 
 def effective_progress(state: AppState, ws: Workspace) -> dict[str, Any]:

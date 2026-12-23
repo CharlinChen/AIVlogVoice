@@ -1,6 +1,28 @@
 # AIVlogVoice
 
-本地部署、单用户（无需登录）的 Vlog 音频处理 Web 工具：上传音频后自动完成降噪/人声增强、ASR（含匿名说话人聚类与句子级时间轴）、时间轴连续化、逐片段切分与升采样、响度归一、MP3 编码，并在前端按时间顺序展示全部片段，支持编辑与导出。
+本地运行的 Vlog 音频处理工具。上传录音后，可用 FunASR 或 MOSS 转写、区分说话人，并输出连续时间轴和逐段 MP3。录音详情页支持试听、编辑、重聚类、优化分段和导出 JSON。
+
+[使用流程](#使用流程) · [环境要求](#环境要求) · [安装](#安装) · [运行](#运行) · [测试](#测试) · [API 概览](#api-概览)
+
+## 使用流程
+
+完成[安装](#安装)后，在 Windows 双击 `start.bat`，默认打开 [本地页面](http://127.0.0.1:28736/)。上传录音时可选择识别方案，并分别配置识别前和生成音频时的处理选项。任务完成后，点击「进入」打开录音详情页。
+
+| 操作 | 用法 |
+|---|---|
+| 试听与筛选 | 播放片段，按说话人或低置信度筛选，也可以点击说话人标签筛选。 |
+| 编辑片段 | 点击「编辑」修改说话人或文本，比较原音和当前输出。调整起止时间后，可从原始录音重新处理该片段。 |
+| 说话人重聚类 | 从每段当前保存的输出 MP3 提取 CAM++ 声纹，再进行凝聚层次聚类。弹窗显示进度和建议，试听的也是输出音频。勾选后点击「接受所选」，或点击「全部接受」。 |
+| 分段优化 | 设置短空白阈值以及前处理、ASR、后处理参数，然后点击「开始优化」。边界变化的片段从原始录音重新处理，全部成功后一次性保存。 |
+| 导出 JSON | 下载完整时间轴、说话人标签、文本和片段文件名。MP3 可在工作区的 `output/` 中找到。 |
+
+### 分段优化规则
+
+- 相邻两段属于同一说话人时合并。
+- 两段语音之间的空白短于阈值，且前后是同一说话人时，合并这三段。
+- 两段语音之间的空白短于阈值，且前后是不同说话人时，将空白平分给前后两段。长度为奇数毫秒时，余下的 1 ms 分给后段。
+
+短空白阈值默认为 500 ms，可设为 0–2000 ms 的整数。空白时长等于阈值时保留。设为 0 可关闭空白处理。
 
 ## 功能
 
@@ -14,8 +36,8 @@
   - `finalize`：写 `result.json`（单一事实来源，schema_version=1）
 - **前端**（Vue 3 + Vite + TypeScript，三条路由）
   - `/` 上传 / 任务列表（进度条、重试、删除）
-  - `/tasks/:taskId` 工作区纵向片段列表（播放、时间轴点、说话人标签、ASR 文本；按说话人/低置信筛选；编辑入口；导出 JSON）
-  - `/tasks/:taskId/segments/:segmentId` 片段编辑页（改文本/说话人；微调起止时间后从原始录音重处理，仅说话人片段降噪、不重跑说话人聚类、失败回滚）
+  - `/tasks/:taskId` 录音详情页，包含片段列表、说话人重聚类、分段优化和 JSON 导出
+  - `/tasks/:taskId/segments/:segmentId` 片段编辑页，支持原音与输出对比试听、编辑文本和说话人、调整时间并从原音重新处理
 - **导出 JSON**：按时间顺序包含全部片段（`segment_id`、`start_ms`/`end_ms`、`speaker_id`、`speaker_display_name`、`text`、`kind`、`audio_file`），不打包音频
 - **可配置**：模型 profile、阈值、编码参数、边界精修参数均在 `configs/default.yaml`
 
@@ -30,20 +52,20 @@ AIVlogVoice/
 ├── backend/
 │   ├── main.py                 FastAPI 入口（lifespan 启动 worker、路由、静态托管 frontend/dist）
 │   ├── config.py               配置加载（YAML + 环境变量）与模型缓存路径
-│   ├── api/                    deps.py / tasks.py / segments.py / speakers.py / operations.py
+│   ├── api/                    任务、片段、说话人、时间轴和操作状态接口
 │   ├── services/               workspace.py / task_queue.py / progress.py / export.py / cleanup.py / speakers.py
 │   ├── pipeline/               preprocess.py / models.py / enhance.py / super_resolution.py / asr.py /
 │   │                           speaker_cluster.py / contiguity.py / boundary_refine.py / loudness.py /
-│   │                           splitter.py / reprocess.py / offsets.py / main_runner.py /
+│   │                           splitter.py / reprocess.py / timeline.py / offsets.py / main_runner.py /
 │   │                           ffmpeg_utils.py / errors.py
-│   ├── processor/worker.py     job 分发（MainJob / SegmentReprocessJob）
+│   ├── processor/             主任务、单片段重处理和批量时间轴操作
 │   └── models/schemas.py       数据模型与 SCHEMA_VERSION
 ├── frontend/                   Vue 3 + Vite + TS SPA（src/views、src/components、src/api、src/composables、src/utils）
 ├── configs/default.yaml        默认配置（模型 profile、阈值、编码参数）
 ├── tests/                      pytest 测试（默认假模型模式）
 ├── docs/
 │   ├── requirements/           原始需求（只读）
-│   ├── design/                 详细设计（00~05）
+│   ├── design/                 详细设计（00–06）
 │   └── discussion/             历史讨论（不作为开发依据）
 ├── ai_read_this.md             项目入口文档（开工前必读）
 └── pyproject.toml
@@ -53,7 +75,7 @@ AIVlogVoice/
 
 - Python 3.12（本项目使用 `.venv`）
 - ffmpeg / ffprobe 在 PATH（`ffmpeg.bin` / `ffmpeg.ffprobe_bin` 可配置）
-- Node.js ≥ 18（构建前端）
+- Node.js 20.19+（20.x）或 22.12+（构建前端）
 - NVIDIA GPU + CUDA（默认 `asr.device: cuda:0`；无 GPU 可用 `lightweight` profile 并把 device 改 `cpu`，或 `AIVLOG_FAKE_MODELS=1` 联调）
 
 ### 模型下载
@@ -106,7 +128,7 @@ uv pip install --python .venv/Scripts/python.exe \
   "wheels/vllm-0.35.0-cp312-cp312-win_amd64.whl[audio]" -e .
 
 # 4) 前端依赖
-cd frontend && npm install
+cd frontend && npm ci
 ```
 
 > 只做传统管线（不装 vLLM）时也可按上面步骤只执行 `-e .` 与第 4 步的等价命令；`-e .` 会把 `torch==2.14.1`/`torchaudio==2.11.1` 解析为 PyPI 上的 CPU 版，因此**必须**带 `--extra-index-url https://download.pytorch.org/whl/cu132`（或先按等价方式从 cu132 源装 GPU 版 torch/torchaudio/torchvision，再 `-e .`）。
@@ -229,15 +251,7 @@ AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 287
 .venv/Scripts/python -m pytest tests/ -q
 ```
 
-共 67 项（假模型 `AIVLOG_FAKE_MODELS=1`，无需 GPU/模型；含任务选项与 MOSS-ASR 测试 `tests/test_moss.py`），覆盖 offsets、contiguity/normalize、loudness、export、workspace、speaker_cluster、boundary_refine、API 全流程（上传/管线/Range 播放/PATCH 移动文件/重处理成功与失败回滚/边界修改连续性/导出/删除/重试/队列满/路径穿越/说话人管理）。前端类型与构建检查：`cd frontend && npm run build`。
-
-## 使用流程
-
-1. 打开 `/`，拖入或选择音频上传；任务自动加入队列并显示阶段进度
-2. 处理完成后点「进入」进入工作区：纵向列表展示全部片段（按时间连续覆盖 `[0, 音频时长]`），每行包含播放按钮、时间轴点/范围、说话人 ID、ASR 文本、编辑按钮
-3. 顶部可按说话人 / 未知无语音 / 低置信筛选；点击说话人标签也可筛选
-4. 点「编辑」进入独立编辑页：可改说话人 ID（含新建）、ASR 文本并保存；也可微调起止时间后「从原始录音重新处理」（不重跑说话人聚类，沿用原 `speaker_id`，失败保持原片段不变）
-5. 顶部「导出 JSON」生成 `exports/export_<时间戳>.json` 并下载
+测试使用假模型，无需 GPU 或模型下载，覆盖上传、时间轴连续性、试听、编辑、导出和失败回滚。[时间轴测试](tests/test_timeline.py)还覆盖输出 MP3 重聚类、选择性接受、可调空白阈值以及长片段 MOSS 分块。前端类型和生产构建可用 `npm --prefix frontend run build` 检查。
 
 ## API 概览
 
@@ -255,7 +269,11 @@ AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 287
 | PATCH | `/api/tasks/{id}/segments/{seg}` | 编辑 `text` / `speaker_id`（移动 mp3 目录） |
 | POST | `/api/tasks/{id}/segments/{seg}/reprocess` | 从原始片段重处理 → 202 `{op_id}` |
 | GET | `/api/tasks/{id}/segments/{seg}/audio` | 播放片段 MP3（支持 Range） |
-| GET | `/api/operations/{op_id}` | 重处理操作状态/结果 |
+| GET | `/api/tasks/{id}/segments/{seg}/original-audio` | 试听原始录音的片段区间 |
+| POST | `/api/tasks/{id}/timeline/speaker_recluster` | 对当前片段输出音频重聚类 → 202 `{op_id}` |
+| POST | `/api/tasks/{id}/timeline/speaker_recluster/{op_id}/apply` | 用 `segment_ids` 接受所选建议，或用 `accept_all: true` 接受全部 |
+| POST | `/api/tasks/{id}/timeline/segment_optimize` | 提交 `short_gap_ms` 和重处理 `options` → 202 `{op_id}` |
+| GET | `/api/operations/{op_id}` | 查询单片段重处理、重聚类或分段优化的状态和结果 |
 | GET/POST | `/api/tasks/{id}/speakers` | 说话人列表 / 新建 |
 | PATCH | `/api/tasks/{id}/speakers/{speaker_id}` | 修改显示名 |
 | POST | `/api/tasks/{id}/export` | 导出 JSON → 201 `{filename, download_url, segment_count}` |
@@ -297,3 +315,4 @@ data/workspaces/<task_id>/
 - `docs/design/03-frontend.md`：前端设计
 - `docs/design/04-data-model-and-export.md`：数据模型与导出 JSON 契约
 - `docs/design/05-deployment-and-testing.md`：部署、环境与测试
+- `docs/design/06-moss-asr.md`：MOSS 识别与 vLLM 服务
