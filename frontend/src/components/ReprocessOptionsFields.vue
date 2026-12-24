@@ -2,7 +2,7 @@
 import { useId } from 'vue'
 import type { PublicConfig, SegmentReprocessOptions } from '../types'
 
-defineProps<{ config: PublicConfig | null; disabled: boolean }>()
+defineProps<{ config: PublicConfig | null; disabled: boolean; postOnly?: boolean }>()
 const model = defineModel<SegmentReprocessOptions>({ required: true })
 const id = useId()
 const effects = [
@@ -13,7 +13,7 @@ const effects = [
 </script>
 
 <template>
-  <fieldset :disabled="disabled">
+  <fieldset v-if="!postOnly" :disabled="disabled">
     <legend>预处理（识别前）</legend>
     <div class="row wrap">
       <label v-for="{ key, name } in effects" :key="key">
@@ -67,7 +67,7 @@ const effects = [
       <p class="muted small enhancement-hint">最大增益为 0 时跳过降噪前放大。</p>
     </fieldset>
   </details>
-  <div class="row wrap">
+  <div v-if="!postOnly" class="row wrap">
     <label :for="`${id}-asr-engine`">ASR 方案</label>
     <select :id="`${id}-asr-engine`" v-model="model.asr_engine" :disabled="disabled">
       <option value="funasr">VAD+ASR（FunASR）</option>

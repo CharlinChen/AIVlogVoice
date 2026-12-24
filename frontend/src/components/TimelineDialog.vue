@@ -4,7 +4,7 @@ import { errorMessage } from '../api/client'
 import { applySpeakerChanges, getOperation, getPublicConfig, startTimelineJob } from '../api/tasks'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
 import type {
-  Operation, OptimizationSummary, PublicConfig, SegmentReprocessOptions, Speaker,
+  Operation, OptimizationSummary, PostprocessSummary, PublicConfig, SegmentReprocessOptions, Speaker,
   SpeakerChange, SpeakerReview, TaskDetail, TimelineKind,
 } from '../types'
 import { formatRange } from '../utils/format'
@@ -14,11 +14,14 @@ import ProgressBar from './ProgressBar.vue'
 import ReprocessOptionsFields from './ReprocessOptionsFields.vue'
 import SpeakerTag from './SpeakerTag.vue'
 
+type TimelineResult = SpeakerReview | OptimizationSummary | PostprocessSummary
+
 const props = defineProps<{ taskId: string; task: TaskDetail; speakers: Speaker[] }>()
 const emit = defineEmits<{ started: []; changed: [] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const kind = ref<TimelineKind>('speaker_recluster')
-const operation = ref<Operation<SpeakerReview | OptimizationSummary> | null>(null)
+const operation = ref<Operation<TimelineResult> | null>(null)
+const postprocessSpeaker = ref('')
 const config = ref<PublicConfig | null>(null)
 const options = ref<SegmentReprocessOptions>({})
 const shortGapMs = ref(500)
@@ -35,18 +38,24 @@ let generation = 0
 
 const { pause, playError, playingSegmentId } = useAudioPlayer()
 const isReview = computed(() => kind.value === 'speaker_recluster')
+const isPostprocess = computed(() => kind.value === 'speaker_postprocess')
+const availableSpeakers = computed(() => props.speakers.filter(speaker => speaker.segment_count > 0))
 const review = computed(() => {
   const result = isReview.value ? operation.value?.result as SpeakerReview | undefined : undefined
   return result?.audio_source === 'output' && result.review_version === 2 ? result : undefined
 })
-const summary = computed(() => !isReview.value ? operation.value?.result as OptimizationSummary | undefined : undefined)
+const summary = computed(() => kind.value === 'segment_optimize' ? operation.value?.result as OptimizationSummary | undefined : undefined)
+const postprocessSummary = computed(() => isPostprocess.value ? operation.value?.result as PostprocessSummary | undefined : undefined)
 const pending = computed(() => {
   const accepted = new Set(review.value?.accepted_ids)
   return review.value?.changes.filter(change => !accepted.has(change.segment_id)) ?? []
 })
 const visibleChanges = computed(() => pending.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
 const pageCount = computed(() => Math.ceil(pending.value.length / pageSize))
-const title = computed(() => isReview.value ? '说话人重聚类' : '分段优化')
+const titles: Record<TimelineKind, string> = {
+  speaker_recluster: '说话人重聚类', segment_optimize: '分段优化', speaker_postprocess: '重新后处理',
+}
+const title = computed(() => titles[kind.value])
 const speakerNames = computed(() => new Map(props.speakers.map(speaker => [speaker.speaker_id, speaker.display_name])))
 
 function speakerName(id: string | null): string {
@@ -70,10 +79,11 @@ function close() {
   pausePreview()
 }
 
-function open(mode: TimelineKind) {
+function open(mode: TimelineKind, speakerId?: string | null) {
   if (!dialog.value || dialog.value.open) return
   pause()
   kind.value = mode
+  postprocessSpeaker.value = availableSpeakers.value.find(speaker => speaker.speaker_id === speakerId)?.speaker_id ?? ''
   operation.value = null
   selected.value = new Set()
   page.value = 0
@@ -81,7 +91,8 @@ function open(mode: TimelineKind) {
   saved.value = ''
   dialog.value.showModal()
   const recent = [...props.task.operations].reverse().find(op => op.kind === mode)
-  if (recent && (recent.status === 'queued' || recent.status === 'running' || (isReview.value && recent.status === 'done'))) {
+  if (recent && (recent.status === 'queued' || recent.status === 'running'
+    || (isReview.value && recent.status === 'done') || (isPostprocess.value && recent.status === 'failed'))) {
     track(recent.op_id, true)
   } else if (isReview.value) {
     void start()
@@ -93,10 +104,20 @@ function open(mode: TimelineKind) {
 async function configure() {
   operation.value = null
   error.value = ''
+  config.value = null
   working.value = true
   try {
     config.value = await getPublicConfig()
     options.value = reprocessFormOptions(config.value, props.task.options)
+    if (isPostprocess.value) {
+      const saved = props.task.options
+      options.value = {
+        enhancement: options.value.enhancement,
+        post_enhance: saved?.post_enhance ?? ((saved?.enhance ?? true) && config.value.profile.enhance.enabled),
+        post_sr: saved?.post_sr ?? config.value.profile.sr.enabled,
+        post_loudness: saved?.post_loudness ?? (config.value.loudness.enabled !== false),
+      }
+    }
   } catch (err) {
     error.value = errorMessage(err)
   } finally {
@@ -112,7 +133,8 @@ async function start() {
   try {
     const response = await startTimelineJob(
       props.taskId, kind.value,
-      isReview.value ? undefined : { options: reprocessPayload(options.value), short_gap_ms: shortGapMs.value },
+      isPostprocess.value ? { options: options.value, speaker_id: postprocessSpeaker.value || null }
+        : isReview.value ? undefined : { options: reprocessPayload(options.value), short_gap_ms: shortGapMs.value },
     )
     operation.value = null
     selected.value = new Set()
@@ -132,7 +154,7 @@ function track(opId: string, replaceLegacy = false) {
   polling.value = true
   const tick = async () => {
     try {
-      const op = await getOperation<SpeakerReview | OptimizationSummary>(opId)
+      const op = await getOperation<TimelineResult>(opId)
       if (generation !== current) return
       error.value = ''
       operation.value = op
@@ -247,6 +269,25 @@ defineExpose({ open })
       </p>
       <p v-else>没有符合规则的片段。</p>
     </section>
+    <section v-else-if="postprocessSummary" class="dialog-body" role="status">
+      <p>已从原始录音重新生成 {{ postprocessSummary.processed_segments }} 段音频。</p>
+    </section>
+    <form v-else-if="isPostprocess && config" class="dialog-body" @submit.prevent="start">
+      <div class="row wrap">
+        <label for="postprocess-speaker">说话人</label>
+        <select id="postprocess-speaker" v-model="postprocessSpeaker" :disabled="working">
+          <option value="">全部已分配的说话人</option>
+          <option v-for="speaker in availableSpeakers" :key="speaker.speaker_id" :value="speaker.speaker_id">
+            {{ speaker.display_name }}（{{ speaker.segment_count }} 段）
+          </option>
+        </select>
+      </div>
+      <p class="muted">从原始录音重新生成所选片段的 MP3，保留现有文本和时间轴，跳过语音识别。</p>
+      <ReprocessOptionsFields v-model="options" :config="config" :disabled="working" post-only />
+      <div class="row">
+        <button class="primary" type="submit" :disabled="working || !availableSpeakers.length">开始后处理</button>
+      </div>
+    </form>
     <form v-else-if="!isReview && config" class="dialog-body" @submit.prevent="start">
       <p>合并相邻的同说话人片段。两段语音之间短于阈值的空白随同一说话人合并，或由前后两位说话人各分一半。</p>
       <div class="row wrap">

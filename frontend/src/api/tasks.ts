@@ -124,7 +124,9 @@ export function getOperation<Result = NonNullable<Operation['result']>>(opId: st
 }
 
 export function startTimelineJob(
-  taskId: string, kind: TimelineKind, body?: { options: SegmentReprocessOptions; short_gap_ms: number },
+  taskId: string, kind: TimelineKind,
+  body?: { options: SegmentReprocessOptions; short_gap_ms: number }
+    | { options: SegmentReprocessOptions; speaker_id: string | null },
 ): Promise<{ op_id: string }> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/timeline/${kind}`, {
     method: 'POST', body: body ? JSON.stringify(body) : undefined,

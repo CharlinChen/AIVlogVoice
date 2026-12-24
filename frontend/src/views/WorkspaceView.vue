@@ -78,11 +78,11 @@ async function loadTask(): Promise<boolean> {
     loadError.value = errorMessage(err)
     throw err
   }
-  const newOptimization = task.value.operations.some(op =>
-    op.kind === 'segment_optimize' && op.status === 'done'
+  const newAudio = task.value.operations.some(op =>
+    (op.kind === 'segment_optimize' || op.kind === 'speaker_postprocess') && op.status === 'done'
       && !previous?.operations.some(old => old.op_id === op.op_id && old.status === 'done'),
   )
-  if (task.value.status === 'done' && (!result.value || (wasProcessing && !hasActiveOps.value) || newOptimization)) {
+  if (task.value.status === 'done' && (!result.value || (wasProcessing && !hasActiveOps.value) || newAudio)) {
     await loadResult()
   }
   if (task.value.status === 'failed') {
@@ -236,6 +236,10 @@ onBeforeUnmount(() => {
         </button>
         <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
           分段优化
+        </button>
+        <button :disabled="timelineDisabled('speaker_postprocess') || !result?.speakers.some(s => s.segment_count > 0)"
+                @click="timelineDialog?.open('speaker_postprocess', speakerFilter)">
+          重新后处理
         </button>
       </div>
     </header>

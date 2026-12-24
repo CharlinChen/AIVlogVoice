@@ -109,6 +109,7 @@ AIVlogVoice/
 6. **工作区/路径安全**：`Workspace.resolve()` realpath 必须位于工作区根内；`task_id/segment_id/speaker_id/导出文件名` 走白名单正则；ffmpeg 用参数数组不用 shell。
 7. **进度模型**：阶段 + 阶段内进度 → `overall_percent`；`progress.json` 节流写入（≤0.5s 一次），HTTP 优先读内存进度。
 8. **片段重处理**：不跑说话人聚类；先写临时 mp3 再 `os.replace` 替换；失败保持原 segment 与旧 mp3 不变；边界可微调（外扩上限 `reprocess.max_expand_ms` 默认 5000ms）并做连续性修补，不变量校验失败整体回滚。
+   **按说话人重新后处理**：按现有边界从原始录音生成所选说话人的 MP3，跳过 ASR 和聚类，批量提交音频和响度数据。
 9. **音频片段目录**：`output/speakers/<speaker_id>/<segment_id>.mp3`；`speaker_id == null` 放 `output/non_speech/<segment_id>.mp3`。
 10. **导出 JSON**：按时间顺序包含全部片段（含 `low_confidence`/`non_speech`），字段含 `speaker_id`、`text`、`audio_file`（basename）；只含元数据不打包音频；导出为当时 `result.json` 的快照。
 11. **演示安全**：无登录；默认绑定 `127.0.0.1`；上传大小限制 `max_upload_mb`、磁盘阈值 `disk_min_free_gb`、文件名清洗。

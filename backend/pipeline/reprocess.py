@@ -142,7 +142,7 @@ def _enhance_clip_chunks(
 def _apply_clip_effects(
     cfg: Config, profile: dict[str, Any], models: Any, source: Path,
     steps: dict[str, bool], folder: Path,
-    *, duration_ms: int, enhancement: dict[str, Any] | None,
+    *, duration_ms: int, enhancement: dict[str, Any] | None, kind: str = "speech",
 ) -> tuple[Path, dict[str, Any] | None]:
     folder.mkdir(exist_ok=True)
     current = source
@@ -169,7 +169,7 @@ def _apply_clip_effects(
     stats = None
     if steps["loudness"]:
         normalized = folder / "normalized.wav"
-        stats = loudness.normalize_segment_wav(cfg, current, normalized, kind="speech", enabled=True)
+        stats = loudness.normalize_segment_wav(cfg, current, normalized, kind=kind, enabled=True)
         current = normalized
     return current, stats
 
@@ -183,6 +183,23 @@ def _align_clip(source: Path, target: Path, duration_ms: int) -> Path:
     samples, _ = offsets.align_audio_length(samples, expected, stage="segment reprocess")
     sf.write(target, samples, rate, subtype="FLOAT")
     return target
+
+
+def postprocess_segment_audio(cfg, profile, models, source, segment, options, temp_root, mp3):
+    start_ms, end_ms = segment["start_ms"], segment["end_ms"]
+    raw = temp_root / "original.wav"
+    ffmpeg_utils.cut_wav(cfg, source, raw, start_ms=start_ms, end_ms=end_ms)
+    audio, stats = _apply_clip_effects(
+        cfg, profile, models, raw,
+        {name: options[f"post_{name}"] for name in ("enhance", "sr", "loudness")},
+        temp_root / "effects", duration_ms=end_ms - start_ms,
+        enhancement=options.get("enhancement"), kind=segment["kind"],
+    )
+    aligned = _align_clip(audio, temp_root / "aligned.wav", end_ms - start_ms)
+    ffmpeg_utils.encode_mp3(cfg, aligned, mp3)
+    if not mp3.is_file() or not mp3.stat().st_size:
+        raise PipelineError("postprocess", "生成的音频文件为空。")
+    return stats or {"gain_db": 0.0, "measured_lufs": None}
 
 
 def reprocess_segment_clip(

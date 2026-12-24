@@ -210,6 +210,45 @@ def test_optimization_failure_rolls_back_all_clips(client, monkeypatch):
     assert {path: ws.resolve_existing(path).read_bytes() for path in audio} == audio
 
 
+def test_speaker_postprocess_uses_original_audio_without_asr(client, monkeypatch):
+    from backend.pipeline import moss_asr
+
+    ws = _seed_task(client, [(500, "a", 220), (1000, "b", 440), (1500, "a", 660), (2000, None, 0)],
+                    output_frequencies=[880, 990, 880, 0])
+    task = ws.read_task()
+    task["options"] = {"asr_engine": "moss"}
+    ws.save_task(task)
+    original = ws.read_result()
+    files = [ws.resolve_existing(s["audio_file"]) for s in original["segments"]]
+    audio = [path.read_bytes() for path in files]
+
+    def unexpected_asr(*args, **kwargs):
+        raise AssertionError("audio-only processing must skip ASR")
+
+    monkeypatch.setattr(moss_asr, "transcribe_clip_moss", unexpected_asr)
+    monkeypatch.setattr(client.app.state.aivlog.models, "funasr", unexpected_asr)
+    url = f"/api/tasks/{ws.task_id}/timeline/speaker_postprocess"
+    assert client.post(url, json={"speaker_id": "missing"}).status_code == 400
+    options = {key: value for key, value in OPTIONS.items() if key.startswith("post_")}
+    operation = _run(client, ws, "speaker_postprocess", {"speaker_id": "a", "options": options})
+    assert operation["status"] == "done", operation
+    assert operation["result"] == {"processed_segments": 2}
+
+    updated = ws.read_result()
+    assert updated["speakers"] == original["speakers"]
+    for index, frequency in [(0, 220), (2, 660)]:
+        before, after = original["segments"][index], updated["segments"][index]
+        for key in ("start_ms", "end_ms", "speaker_id", "text", "kind", "audio_file"):
+            assert after[key] == before[key]
+        assert after["file_rev"] > before["file_rev"]
+        samples, rate = sf.read(files[index])
+        frequencies = np.fft.rfftfreq(len(samples), d=1 / rate)
+        assert frequencies[np.argmax(np.abs(np.fft.rfft(samples)))] == pytest.approx(frequency, abs=3)
+    for index in (1, 3):
+        assert updated["segments"][index] == original["segments"][index]
+        assert files[index].read_bytes() == audio[index]
+
+
 @pytest.mark.parametrize("silence_kind", ["low_confidence", "speech"])
 def test_unknown_speech_is_not_a_blank(silence_kind):
     segments = [

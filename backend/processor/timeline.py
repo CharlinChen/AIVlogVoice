@@ -8,8 +8,10 @@ from pathlib import Path
 
 from backend.pipeline import ffmpeg_utils
 from backend.pipeline.options import apply_task_enhance_model, resolve_task_options
-from backend.pipeline.reprocess import reprocess_segment_clip
-from backend.pipeline.timeline import DEFAULT_SHORT_GAP_MS, OPTIMIZE, RECLUSTER, plan_optimized_segments, propose_speakers
+from backend.pipeline.reprocess import postprocess_segment_audio, reprocess_segment_clip
+from backend.pipeline.timeline import (
+    DEFAULT_SHORT_GAP_MS, OPTIMIZE, POSTPROCESS, RECLUSTER, plan_optimized_segments, propose_speakers, speaker_segments,
+)
 from backend.processor.worker import Job, WorkerContext, commit_rendered_result
 from backend.services.speakers import recompute_speaker_counts
 from backend.services.vllm_server import get_vllm_manager
@@ -54,6 +56,10 @@ def run_timeline_job(job: Job, ctx: WorkerContext) -> None:
                 if is_recluster:
                     manager.stop()
                     summary = propose_speakers(ctx.cfg, ctx.models, ws, original, Path(tmp), progress)
+                elif op["kind"] == POSTPROCESS:
+                    if options["post_enhance"] or options["post_sr"]:
+                        manager.stop()
+                    summary = _postprocess_speakers(ctx, ws, task, original, op, Path(tmp), progress)
                 else:
                     segments, changed = plan_optimized_segments(
                         original["segments"], short_gap_ms=op.get("short_gap_ms", DEFAULT_SHORT_GAP_MS),
@@ -83,6 +89,45 @@ def run_timeline_job(job: Job, ctx: WorkerContext) -> None:
     except Exception as exc:
         logger.exception("timeline operation %s failed for %s", op["op_id"], job.task_id)
         update(status="failed", error={"stage": op.get("stage"), "message": str(exc), "time": time.time()})
+
+
+def _postprocess_speakers(ctx, ws, task, original, op, temp_root, progress):
+    cfg = ctx.cfg
+    profile = cfg.profile()
+    apply_task_enhance_model(profile, resolve_task_options(task, profile), original)
+    segments = [dict(segment) for segment in original["segments"]]
+    selected = speaker_segments(segments, op.get("speaker_id"))
+    if not selected:
+        raise ValueError("没有可处理的说话人片段。")
+    source = ws.resolve_existing(original.get("source_file") or task.get("source_path") or "")
+    if source.suffix.lower() != ".wav":
+        # Decode compressed uploads once so later cuts can seek directly.
+        decoded = temp_root / "original.wav"
+        rate = ffmpeg_utils.probe_audio(cfg, source)["source_sample_rate"]
+        ffmpeg_utils.to_wav_mono(cfg, source, decoded, sample_rate=rate or 48000)
+        source = decoded
+
+    rendered = []
+    for index, segment in enumerate(selected):
+        progress("postprocess", 5 + 90 * index / len(selected), f"生成片段音频 {index + 1}/{len(selected)}")
+        mp3 = temp_root / f"{index}.mp3"
+        with tempfile.TemporaryDirectory(prefix="clip-", dir=temp_root) as tmp:
+            stats = postprocess_segment_audio(cfg, profile, ctx.models, source, segment, op["options"], Path(tmp), mp3)
+        now = time.time()
+        segment.update(
+            gain_db=stats["gain_db"], measured_lufs=stats["measured_lufs"],
+            reprocessed=True, reprocessed_at=now, updated_at=now,
+            file_rev=max(int(now * 1000), int(segment.get("file_rev") or 0) + 1),
+        )
+        rendered.append((mp3, segment))
+
+    progress("commit", 97, "保存后处理音频")
+    with ctx.manager.lock_for(ws.task_id):
+        if ws.read_result() != original:
+            raise ValueError("片段列表已变化，请刷新后重新后处理。")
+        updated = {**original, "segments": segments, "updated_at": time.time()}
+        commit_rendered_result(ws, original, updated, rendered, verify_all_audio=False)
+    return {"processed_segments": len(selected)}
 
 
 def _render_optimized(ctx, ws, task, result, segments, options, source_rel, temp_root, progress):

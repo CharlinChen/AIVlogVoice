@@ -3,7 +3,7 @@
 export type SegmentKind = 'speech' | 'low_confidence' | 'non_speech'
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'cancelled'
 export type OperationStatus = 'queued' | 'running' | 'done' | 'failed'
-export type TimelineKind = 'speaker_recluster' | 'segment_optimize'
+export type TimelineKind = 'speaker_recluster' | 'segment_optimize' | 'speaker_postprocess'
 
 export interface Segment {
   segment_id: string
@@ -159,6 +159,10 @@ export interface SpeakerReview {
 export interface OptimizationSummary {
   changed_segments: number
   removed_segments: number
+}
+
+export interface PostprocessSummary {
+  processed_segments: number
 }
 
 export interface Operation<Result = ClipOperationResult> {

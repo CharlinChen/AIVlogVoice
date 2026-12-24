@@ -296,6 +296,7 @@ def run_main(job, ctx):
 | PATCH | `/api/tasks/{task_id}/segments/{segment_id}` | `{text?, speaker_id?}` | 更新后的 Segment（含 `speakers`、`audio_url`） | 编辑保存 |
 | GET | `/api/tasks/{task_id}/segments/{segment_id}` | – | 单个 Segment（含 `speakers`、`audio_url`） | 编辑页回填/刷新 |
 | POST | `/api/tasks/{task_id}/segments/{segment_id}/reprocess` | `{start_ms?, end_ms?, options?, tail_extension_ms?}` | 202 `{op_id}` | 片段重处理（高优先级入队） |
+| POST | `/api/tasks/{task_id}/timeline/speaker_postprocess` | `{speaker_id?, options?: {post_enhance?, post_sr?, post_loudness?, enhancement?}}` | 202 `{op_id, status}` | 从原始录音重做音频后处理，`speaker_id` 省略或为 `null` 时处理全部已分配的片段，操作结果返回 `processed_segments` |
 | GET | `/api/operations/{op_id}` | – | `{op_id, task_id, segment_id, status, stage, progress, error}` | 编辑页轮询 |
 | GET | `/api/tasks/{task_id}/speakers` | – | `[{speaker_id, display_name, count}]` | 说话人筛选/编辑下拉 |
 | POST | `/api/tasks/{task_id}/speakers` | `{speaker_id, display_name?}` | 201 | 新建说话人（可选） |

@@ -11,10 +11,12 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import api_error, get_state, get_workspace, parse_reprocess_options
 from backend.api.tasks import validate_task_id_or_400
+from backend.pipeline.options import InvalidOption, parse_bool_option, resolve_task_options
+from backend.pipeline.reprocess import parse_segment_enhance
 from backend.pipeline.splitter import audio_rel_path
 from backend.pipeline.timeline import (
-    DEFAULT_SHORT_GAP_MS, MAX_SHORT_GAP_MS, OPTIMIZE, RECLUSTER,
-    RECLUSTER_AUDIO_SOURCE, RECLUSTER_REVIEW_VERSION,
+    DEFAULT_SHORT_GAP_MS, MAX_SHORT_GAP_MS, OPTIMIZE, POSTPROCESS, RECLUSTER,
+    RECLUSTER_AUDIO_SOURCE, RECLUSTER_REVIEW_VERSION, speaker_segments,
 )
 from backend.processor.worker import JobKind, commit_rendered_result
 from backend.services.speakers import recompute_speaker_counts
@@ -35,9 +37,29 @@ def _require_idle(ws) -> None:
         raise api_error(409, "task_active", "请等待当前处理完成。")
 
 
+def _postprocess_options(state, ws, raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise api_error(400, "invalid_option", "后处理参数必须为对象。")
+    profile = state.cfg.profile()
+    task_options = resolve_task_options(ws.read_task(), profile)
+    defaults = {
+        "post_enhance": task_options["enhance"] and bool(profile["enhance"].get("enabled")),
+        "post_sr": bool(profile["sr"].get("enabled", True)),
+        "post_loudness": bool(state.cfg.loudness.get("enabled", True)),
+    }
+    try:
+        options = {key: parse_bool_option(raw.get(key, task_options.get(key, default)), key)
+                   for key, default in defaults.items()}
+        if options["post_enhance"] and "enhancement" in raw:
+            options["enhancement"] = parse_segment_enhance(raw["enhancement"])
+    except InvalidOption as exc:
+        raise api_error(400, "invalid_option", str(exc)) from exc
+    return options
+
+
 @router.post("/{kind}", status_code=202)
 def start_timeline_job(
-    request: Request, task_id: str, kind: Literal["speaker_recluster", "segment_optimize"],
+    request: Request, task_id: str, kind: Literal["speaker_recluster", "segment_optimize", "speaker_postprocess"],
     body: dict | None = None,
 ) -> dict:
     state = get_state(request)
@@ -45,7 +67,8 @@ def start_timeline_job(
     ws = get_workspace(state, task_id)
     with state.manager.lock_for(task_id):
         _require_idle(ws)
-        if not isinstance(ws.read_result(), dict):
+        result = ws.read_result()
+        if not isinstance(result, dict):
             raise api_error(404, "result_not_ready", "任务结果不可用。")
         op_id = f"op_{uuid.uuid4().hex}"
         op = {
@@ -58,6 +81,13 @@ def start_timeline_job(
                 raise api_error(400, "invalid_short_gap_ms", f"短空白阈值须为 0–{MAX_SHORT_GAP_MS} ms 的整数。")
             op["short_gap_ms"] = short_gap_ms
             op["options"] = parse_reprocess_options(state, ws, (body or {}).get("options", {}))
+        if kind == POSTPROCESS:
+            speaker_id = (body or {}).get("speaker_id")
+            if ((speaker_id is not None and not isinstance(speaker_id, str))
+                    or not speaker_segments(result["segments"], speaker_id)):
+                raise api_error(400, "invalid_speaker", "没有可处理的说话人片段。")
+            op["speaker_id"] = speaker_id
+            op["options"] = _postprocess_options(state, ws, (body or {}).get("options", {}))
         ws.save_operation(op)
         try:
             state.queue.enqueue(JobKind.TIMELINE, task_id, {"op_id": op_id})

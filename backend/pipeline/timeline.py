@@ -14,7 +14,8 @@ from backend.services.workspace import Workspace, WorkspaceError
 
 RECLUSTER = "speaker_recluster"
 OPTIMIZE = "segment_optimize"
-TIMELINE_KINDS = {RECLUSTER, OPTIMIZE}
+POSTPROCESS = "speaker_postprocess"
+TIMELINE_KINDS = {RECLUSTER, OPTIMIZE, POSTPROCESS}
 DEFAULT_SHORT_GAP_MS = 500
 MAX_SHORT_GAP_MS = 2000
 MIN_SPEAKER_CLIP_MS = 100
@@ -29,6 +30,10 @@ def active_timeline_operation(operations: list[dict]) -> bool:
         op.get("kind") in TIMELINE_KINDS and op.get("status") in {"queued", "running"}
         for op in operations
     )
+
+
+def speaker_segments(segments: list[dict], speaker_id: str | None) -> list[dict]:
+    return [s for s in segments if s.get("speaker_id") and (speaker_id is None or s["speaker_id"] == speaker_id)]
 
 
 def plan_optimized_segments(
