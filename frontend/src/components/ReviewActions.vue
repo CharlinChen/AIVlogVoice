@@ -1,4 +1,5 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
+import Icon from './Icon.vue'
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { errorMessage } from '../api/client'
 import { exportReview, patchSegment } from '../api/tasks'
@@ -51,6 +52,16 @@ function stop() {
 }
 onBeforeUnmount(stop)
 
+function onShortcut(event: KeyboardEvent) {
+  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
+      saving.value || !dialog.value?.open || !current.value) return
+  const action = decisions[Number(event.key) - 1]
+  if (action) {
+    event.preventDefault()
+    void decide(action)
+  }
+}
+
 async function decide(review: Review) {
   if (saving.value) return
   const item = current.value
@@ -94,23 +105,24 @@ async function download() {
   <section class="card">
     <div class="row spread">
       <button class="primary" :disabled="busy || !segments.length || exporting" @click="start">
-        人工校验（{{ segments.length }}）
+        <Icon name="headphones" /> 人工校验（{{ segments.length }}）
       </button>
       <form class="row" @submit.prevent="download">
         <label>导出说话人 <input v-model="prefix" type="text" maxlength="80" placeholder="填写文件名前缀" required /></label>
         <button class="primary" :disabled="busy || !approved.length || !prefix.trim() || exporting">
-          {{ exporting ? '打包中…' : '导出通过音频（' + approved.length + '）' }}
+          <Icon name="download" /> {{ exporting ? '打包中…' : '导出通过音频（' + approved.length + '）' }}
         </button>
       </form>
     </div>
-    <p class="muted">校验当前列表。导出包含所选说话人和时长范围内全部已通过片段，忽略问题分类筛选。文件示例：{{ prefix.trim() || 'speaker' }}_001.mp3</p>
+    <p class="muted">校验当前列表。导出仅包含筛选范围内已通过的片段，忽略问题分类。文件示例：{{ prefix.trim() || 'speaker' }}_001.mp3</p>
     <p v-if="exportError" role="alert">{{ exportError }}</p>
   </section>
-  <dialog ref="dialog" aria-label="人工校验" @cancel="saving && $event.preventDefault()" @close="stop">
+  <dialog ref="dialog" @keydown="onShortcut" aria-label="人工校验" @cancel="saving && $event.preventDefault()" @close="stop">
     <div class="row spread">
       <strong>人工校验 · {{ index + 1 }} / {{ queue.length }}</strong>
       <button :disabled="saving" @click="dialog?.close()">结束校验</button>
     </div>
+    <progress aria-label="本轮校验进度" :value="index" :max="queue.length || 1" />
     <template v-if="current">
       <p class="muted">{{ speakerDisplay(current.speaker_id, speakers) }} · {{ formatRange(current.start_ms, current.end_ms) }} · {{ reviewLabels[current.review ?? 'pending'] }}</p>
       <div class="transcript">{{ current.text || '（无文本）' }}</div>
@@ -118,8 +130,8 @@ async function download() {
     <audio ref="player" controls />
     <p v-if="problem" role="alert">{{ problem }}</p>
     <div class="decisions">
-      <button v-for="key in decisions" :key="key" :disabled="saving" @click="decide(key)"
-              :class="{ primary: key === 'passed', danger: key === 'excluded' }">{{ reviewLabels[key] }}</button>
+      <button v-for="(key, i) in decisions" :key="key" :disabled="saving" @click="decide(key)"
+              class="review-color" :data-review="key"><kbd>{{ i+1 }}</kbd> {{ reviewLabels[key] }}</button>
     </div>
   </dialog>
 </template>
@@ -147,5 +159,14 @@ dialog::backdrop { background: #0f172a80; }
 }
 audio { width: 100%; }
 .decisions { margin-top: 18px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-.decisions button { padding: 12px 4px; }
+progress { width:100%; height:7px; margin-top:12px; accent-color:var(--primary); }
+section p { font-size:13px; }
+form, label, input { max-width:100%; }
+.decisions button { padding: 12px 4px; border-color:transparent; }
+.decisions button:hover:not(:disabled) { border-color:currentColor; color:var(--ink); background:var(--tint); }
+kbd { font: inherit; font-size:12px; padding:1px 5px; border:1px solid; border-radius:4px; }
+@media (max-width:520px) {
+  .decisions { grid-template-columns:repeat(2,1fr); }
+  dialog { padding:14px; }
+}
 </style>

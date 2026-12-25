@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Icon from './Icon.vue'
 import { useAudioPlayer } from '../composables/useAudioPlayer'
 
 const props = defineProps<{
@@ -21,8 +22,7 @@ function onClick() {
     :title="playingSegmentId === segmentId ? '暂停' : '播放片段'"
     @click.stop="onClick"
   >
-    <span v-if="playingSegmentId === segmentId">⏸</span>
-    <span v-else>▶</span>
+    <Icon :name="playingSegmentId === segmentId ? 'pause' : 'play'" />
   </button>
 </template>
 
@@ -33,6 +33,9 @@ function onClick() {
   justify-content: center;
   border-radius: 50%;
   padding: 0;
+  background: #f0f1ff;
+  border-color: transparent;
+  color: var(--primary);
   width: 32px;
   height: 32px;
   flex: 0 0 32px;

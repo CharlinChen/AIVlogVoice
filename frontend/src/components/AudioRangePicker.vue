@@ -281,7 +281,7 @@ watch(zoom, async () => {
             <path :d="bars" stroke="#e97910" :style="{clipPath: 'inset(0 ' + right + ' 0 ' + pos(start) + ')'}" />
           </svg>
           <div class="selection" :style="{left: pos(start), right}"></div>
-          <div class="needle" :style="{left: pos(cursor)}"></div>
+          <div class="needle" :style="{ left: 'clamp(0px, ' + pos(cursor) + ', 100% - 2px)' }"></div>
           <button v-for="(block, i) in focused ? [] : blocks?.slice(0,-1)" :key="i" :data-edge="i" class="grip"
                   :class="{ active: divider === i }" :disabled="busy" role="slider" :aria-label="'分割线 ' + (i+1)"
                   :aria-valuemin="block.start_ms+1" :aria-valuemax="blocks![i+1].end_ms-1"
@@ -328,17 +328,18 @@ watch(zoom, async () => {
 .sources button[aria-pressed=true] { background: var(--primary); color: white; }
 .range { color: #a54809; background: #fff4e6; padding: 5px 10px; border-radius: 6px; }
 .viewport { overflow-x: auto; }
-.track { height: 126px; position: relative; touch-action: none; cursor: crosshair; user-select: none; }
+.track { height: 126px; position: relative; overflow: clip; touch-action: none; cursor: crosshair; user-select: none; }
 .track svg, .selection, .needle { position: absolute; top: 0; height: 96px; pointer-events: none; }
 .track svg { width: 100%; stroke-width: 1.9; stroke-linecap: round; }
 .controls .primary { display: inline-flex; align-items: center; gap: 6px; }
-.selection { border: 2px solid #f68a21; border-radius: 6px; background: #ff98001c; }
+.selection { border: 2px solid #f68a21; border-radius: 6px; background: #ff980016; }
 .needle { border-left: 2px solid #274bd7; }
 .needle::before { content: ''; display:block; margin-left:-6px; border:5px solid transparent; border-top:8px solid #274bd7; }
 .grip { position: absolute; top: 0; height: 96px; width: 16px; padding: 0; transform: translateX(-50%); border: none; cursor: ew-resize; background: transparent; color: #374151; touch-action: none; }
 .grip::before { content: ''; display: block; margin: auto; width: 2px; height: 100%; background: currentColor; }
 .grip::after { content: ''; position: absolute; top: 0; left: 1px; width: 14px; height: 23px; border-radius: 5px; background: currentColor; }
 .grip.active, .grip:hover:not(:disabled) { color: #dc2626; z-index: 1; }
+.ticks { border-top:1px solid var(--border); padding-top:3px; font-variant-numeric:tabular-nums; }
 .ticks { position: absolute; bottom: 3px; width: 100%; display: flex; justify-content: space-between; font-size: 12px; color: #66758d; }
 .controls { margin-top: 10px; }
 .controls strong { color: #274bd7; }

@@ -64,7 +64,13 @@ def repartition(cfg: Config, ws: Workspace, result: Block, target: Block, body: 
                 a, b = item["start_ms"], item["end_ms"]
                 text, speaker = item["text"], item["speaker_id"]
                 same = existing.get((a, b))
-                review = item.get("review", same.get("review", "pending")) if same else "needs_review"
+                # A copied block may carry its old review. Only keep an explicit choice after recutting.
+                if same:
+                    review = item.get("review", same.get("review", "pending"))
+                elif item.get("review_override") is True:
+                    review = item.get("review", "needs_review")
+                else:
+                    review = "needs_review"
                 if same and same.get("text", "") == text and same.get("speaker_id") == speaker:
                     if review != same.get("review", "pending"):
                         same = {**same, "review": review, "updated_at": now}

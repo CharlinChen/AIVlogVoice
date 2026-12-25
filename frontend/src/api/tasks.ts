@@ -114,7 +114,7 @@ export function patchSegment(taskId: string, segmentId: string, body: { review?:
   })
 }
 
-export type TimelineBlock = Pick<Segment, 'start_ms' | 'end_ms' | 'speaker_id' | 'text' | 'review'>
+export type TimelineBlock = Pick<Segment, 'start_ms' | 'end_ms' | 'speaker_id' | 'text' | 'review'> & { review_override?: boolean }
 
 export function repartition(taskId: string, segmentId: string, before: Segment[], blocks: TimelineBlock[]) {
   return apiFetch<{ segments: Segment[] }>(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}/repartition`, {

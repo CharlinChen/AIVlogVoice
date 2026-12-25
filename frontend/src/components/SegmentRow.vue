@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import Icon from './Icon.vue'
 import { computed, ref } from 'vue'
 import { reviewLabels } from '../types'
 import type { Segment, Speaker } from '../types'
 import AudioPlayerButton from './AudioPlayerButton.vue'
 import SpeakerTag from './SpeakerTag.vue'
-import { formatRange, formatTimeMs } from '../utils/format'
+import { formatRange } from '../utils/format'
 
 const props = defineProps<{
   taskId: string
@@ -45,14 +46,14 @@ function rowClass() {
 </script>
 
 <template>
-  <div class="segment-row" :class="rowClass()">
+  <div class="segment-row segment-columns" :class="rowClass()">
     <div class="col-play">
       <AudioPlayerButton :segment-id="segment.segment_id" :audio-url="audioUrl" />
     </div>
     <div class="col-time" :title="`${segment.start_ms}ms – ${segment.end_ms}ms（时长 ${segment.end_ms - segment.start_ms}ms）`">
-      <span class="time-point">{{ formatTimeMs(segment.start_ms) }}</span>
-      <span class="time-range muted">{{ formatRange(segment.start_ms, segment.end_ms) }}</span>
+      {{ formatRange(segment.start_ms, segment.end_ms) }}
     </div>
+    <span class="duration">{{ ((segment.end_ms - segment.start_ms) / 1000).toFixed(2) }} s</span>
     <div class="col-speaker">
       <SpeakerTag
         :speaker-id="segment.speaker_id"
@@ -68,109 +69,29 @@ function rowClass() {
       <span v-if="segment.edited" class="flag" title="已人工修改">已改</span>
       <span v-if="segment.reprocessed" class="flag" title="已从原始片段重新处理">已重处理</span>
     </div>
-    <div class="col-actions">
-      <span v-if="segment.review && segment.review !== 'pending'" class="badge"
-            :style="{ color: segment.review === 'passed' ? '#047857' : '#92400e' }">{{ reviewLabels[segment.review] }}</span>
-      <span class="seg-id muted">{{ segment.segment_id }}</span>
-      <button class="edit-btn" @click.stop="emit('edit', segment.segment_id)">编辑</button>
-    </div>
+    <span class="badge review-color" :data-review="segment.review">{{ reviewLabels[segment.review ?? 'pending'] }}</span>
+    <button class="edit-btn subtle" :title="segment.segment_id" @click.stop="emit('edit', segment.segment_id)"><Icon name="edit" />编辑</button>
   </div>
 </template>
 
 <style scoped>
-.segment-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  background: #fff;
-  min-height: 52px;
-  border-left: 4px solid transparent;
-}
-.segment-row.kind-low_confidence {
-  background: var(--warn-bg);
-  border-left-color: var(--warn-border);
-}
-.segment-row.kind-non_speech {
-  background: var(--muted-bg);
-  border-left-color: #cbd5e1;
-  color: var(--muted);
-}
-.segment-row.playing {
-  background: #eff6ff;
-}
-.col-play {
-  flex: 0 0 36px;
-}
-.col-time {
-  flex: 0 0 190px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-variant-numeric: tabular-nums;
-}
-.time-point {
-  font-weight: 600;
-}
-.time-range {
-  font-size: 11px;
-}
-.col-speaker {
-  flex: 0 0 190px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.col-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  cursor: pointer;
-}
-.col-text.expanded {
-  white-space: normal;
-  overflow: visible;
-  word-break: break-word;
-}
-.empty-text {
-  color: var(--muted);
-}
-.flag {
-  display: inline-block;
-  font-size: 11px;
-  color: #1d4ed8;
-  background: #dbeafe;
-  border-radius: 4px;
-  padding: 0 4px;
-  margin-left: 6px;
-}
-.col-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.seg-id {
-  font-size: 11px;
-}
-.edit-btn {
-  padding: 4px 10px;
-}
-@media (max-width: 900px) {
-  .segment-row {
-    flex-wrap: wrap;
-  }
-  .col-time,
-  .col-speaker {
-    flex: 0 0 auto;
-  }
-  .col-text {
-    flex-basis: 100%;
-    order: 5;
-  }
+.segment-row { border-top: 1px solid #edf0f6; font-size: 14px; }
+.segment-row:hover { background: #f7f8ff; }
+.segment-row.playing { background: #efefff; box-shadow: inset 3px 0 var(--primary); }
+.col-time, .duration { font-size: 13px; color: #4c5a73; }
+.duration, .empty-text, .kind-non_speech .col-time { color: var(--muted); }
+.col-speaker { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
+.col-text { cursor:pointer; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; line-height:1.7; }
+.col-text.expanded { overflow-wrap:anywhere; white-space:pre-wrap; }
+.flag { font-size:11px; background:#eef2ff; color:#555baa; margin-left:8px; padding:2px 5px; border-radius:4px; }
+.review-color { justify-self:start; }
+.edit-btn { padding:5px; color:var(--primary-dark); }
+@media(max-width:900px) {
+  .col-time { grid-column: 2 / 4; }
+  .duration { text-align:right; }
+  .col-speaker { grid-column: 2; }
+  .col-text { grid-row: 3; grid-column: 2 / -1; }
+  .edit-btn { grid-row:2; grid-column:4; }
+  .review-color { grid-row:2; grid-column:3; }
 }
 </style>

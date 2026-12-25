@@ -475,11 +475,13 @@ def test_manual_repartition(client, sample_wav, monkeypatch):
         patch.setattr(ffmpeg_utils, "encode_mp3", fail)
         assert client.post(endpoint, json=payload).status_code == 500
         assert client.get(base + "/result").json()["segments"] == all_segments
+    blocks[1]["review_override"] = True
     response = client.post(endpoint, json=payload).raise_for_status()
     revised = response.json()["segments"]
     assert revised[1]["text"] == "第一段" and revised[1]["speaker_id"] == "guest"
     assert revised[2]["text"] == "第二段" and revised[2]["speaker_id"] == "speaker_0"
-    assert revised[1]["review"] == revised[2]["review"] == "needs_review"
+    assert revised[1]["review"] == "passed"
+    assert revised[2]["review"] == "needs_review"
     result = client.get(base + "/result").json()["segments"]
     assert result[0] == old[0] and result[3:] == all_segments[2:]
     assert client.get(base + "/segments/" + revised[1]["segment_id"] + "/audio").is_success

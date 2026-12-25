@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Icon from '../components/Icon.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { exportTask, getResult, getTask } from '../api/tasks'
@@ -125,6 +126,18 @@ function queryFilter(key: string) {
   })
 }
 const category = queryFilter('category')
+const hideSilent = queryFilter('hideSilent')
+const more = ref<HTMLDetailsElement>()
+const summary = computed(() => {
+  let passed = 0, retry = 0, issues = 0, excluded = 0
+  for (const s of scopedSegments.value) {
+    if (s.review === 'passed') passed++
+    else if (s.review === 'needs_review') retry++
+    else if (s.review === 'excluded') excluded++
+    else if (s.review && s.review !== 'pending') issues++
+  }
+  return { passed, retry, issues, checked: passed + issues + excluded }
+})
 const minSeconds = queryFilter('min')
 const maxSeconds = queryFilter('max')
 const minMs = computed(() => Number(minSeconds.value) * 1000)
@@ -133,6 +146,7 @@ const invalidRange = computed(() => !(minMs.value >= 0 && maxMs.value >= minMs.v
 const scopedSegments = computed(() => {
   if (!result.value) return []
   const segs = result.value.segments.filter(s => {
+    if (hideSilent.value === '1' && s.kind === 'non_speech') return false
     const duration = s.end_ms - s.start_ms
     return !reviewing.value || (!invalidRange.value && duration >= minMs.value && duration <= maxMs.value)
   })
@@ -146,15 +160,6 @@ const scopedSegments = computed(() => {
 const filteredSegments = computed(() => scopedSegments.value.filter(
   s => !category.value || (s.review ?? 'pending') === category.value,
 ))
-
-const filterLabel = computed(() => {
-  const f = filterSpeaker.value
-  if (f === undefined) return ''
-  if (f === null) return '未知 / 无语音'
-  if (f === 'LOW_CONF') return '低置信片段'
-  const spk = result.value?.speakers.find((s) => s.speaker_id === f)
-  return spk?.display_name || f
-})
 
 async function onExport() {
   exporting.value = true
@@ -225,44 +230,27 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page workspace">
     <header class="ws-header">
-      <div class="row">
-        <button v-if="reviewing" @click="pause(); router.push({ name: 'workspace', query: { speaker: route.query.speaker } })">← 返回片段列表</button>
+      <div class="row heading">
+        <button v-if="reviewing" @click="pause(); router.push({ name: 'workspace', query: { speaker: route.query.speaker, hideSilent: route.query.hideSilent } })"><Icon name="back" />返回片段列表</button>
         <strong v-if="reviewing">导出校验</strong>
-        <button v-else @click="router.push('/')">← 返回</button>
+        <button v-else @click="router.push('/')"><Icon name="back" />返回</button>
         <template v-if="task">
           <h1 class="title">{{ task.filename }}</h1>
           <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
           <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
         </template>
       </div>
-      <div v-if="task && task.status === 'done'" class="row toolbar">
-        <SpeakerFilter v-if="result" v-model="speakerFilter" :speakers="result.speakers" />
-        <select v-model="category" aria-label="问题分类">
-          <option value="">全部问题分类</option>
-          <option v-for="(label, key) in reviewLabels" :key="key" :value="key">{{ label }}</option>
-        </select>
-        <template v-if="reviewing">
-          <label>最短 <input v-model="minSeconds" type="number" min="0" step="any" placeholder="0" /> 秒</label>
-          <label>最长 <input v-model="maxSeconds" type="number" min="0" step="any" placeholder="不限" /> 秒</label>
-          <span v-if="invalidRange" class="error-banner">请输入有效的时长范围</span>
-        </template>
-        <template v-else>
-          <button class="primary" :disabled="!result || hasActiveOps"
-                  @click="pause(); router.push({ name: 'review', query: route.query })">导出校验</button>
-          <button :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
-          <button :disabled="timelineDisabled('speaker_recluster')" @click="timelineDialog?.open('speaker_recluster')">
-            说话人重聚类
-          </button>
-          <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
-            分段优化
-          </button>
-          <button :disabled="timelineDisabled('speaker_postprocess') || !result?.speakers.some(s => s.segment_count > 0)"
-                  @click="timelineDialog?.open('speaker_postprocess', speakerFilter)">
-            重新后处理
-          </button>
-        </template>
+      <div v-if="result" class="summary card">
+        <div><span>范围内片段</span><strong>{{ scopedSegments.length }}</strong></div>
+        <div><span>已通过</span><strong class="pass">{{ summary.passed }}</strong></div>
+        <div><span>待重校验</span><strong class="retry">{{ summary.retry }}</strong></div>
+        <div><span>存在问题</span><strong class="issues">{{ summary.issues }}</strong></div>
+        <div class="completion" title="已校验包含通过、存在问题和不导出，待重校验不计入进度">
+          <div class="spread"><span>校验进度</span><b>{{ summary.checked }} / {{ scopedSegments.length }}</b></div>
+          <div class="progress-track"><div class="progress-fill" :style="{width: summary.checked / (scopedSegments.length || 1) * 100 + '%'}"></div></div>
+        </div>
       </div>
       <ReviewActions v-if="reviewing && result" :task-id="taskId" :segments="filteredSegments"
                      :scope="scopedSegments" :speakers="result.speakers" :busy="hasActiveOps"
@@ -300,9 +288,46 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="!result" class="muted">加载片段列表中…</div>
         <template v-else>
-          <div class="list-meta muted">
-            <span v-if="filterLabel || reviewing || category">{{ filterLabel }}  当前显示 {{ filteredSegments.length }} / 总 {{ result.segments.length }} 条</span>
-            <span v-else>共 {{ result.segments.length }} 条片段（按时间顺序连续覆盖 0 ~ {{ formatDurationMs(result.audio_duration_ms) }}）</span>
+          <div class="sticky">
+            <div class="row toolbar">
+              <SpeakerFilter v-if="result" v-model="speakerFilter" :speakers="result.speakers" />
+              <select v-model="category" aria-label="问题分类">
+                <option value="">全部问题分类</option>
+                <option v-for="(label, key) in reviewLabels" :key="key" :value="key">{{ label }}</option>
+              </select>
+              <label class="hide"><input v-model="hideSilent" type="checkbox" true-value="1" false-value="" />隐藏无语音</label>
+              <template v-if="reviewing">
+                <label>最短 <input v-model="minSeconds" type="number" min="0" step="any" placeholder="0" /> 秒</label>
+                <label>最长 <input v-model="maxSeconds" type="number" min="0" step="any" placeholder="不限" /> 秒</label>
+                <span v-if="invalidRange" class="error-banner">请输入有效的时长范围</span>
+              </template>
+              <template v-else>
+                <button class="primary review-link" :disabled="!result || hasActiveOps"
+                        @click="pause(); router.push({ name: 'review', query: route.query })"><Icon name="headphones" />导出校验</button>
+                <details ref="more" class="more" @keydown.esc="more!.open = false"
+                        @focusout="!more?.contains($event.relatedTarget as Node) && more?.removeAttribute('open')">
+                  <summary><Icon name="more" /> 更多操作</summary>
+                  <div @click="more!.open = false">
+                    <button :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
+                    <button :disabled="timelineDisabled('speaker_recluster')" @click="timelineDialog?.open('speaker_recluster')">
+                      说话人重聚类
+                    </button>
+                    <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
+                      分段优化
+                    </button>
+                    <button :disabled="timelineDisabled('speaker_postprocess') || !result?.speakers.some(s => s.segment_count > 0)"
+                            @click="timelineDialog?.open('speaker_postprocess', speakerFilter)">
+                      重新后处理
+                    </button>
+                  </div>
+                </details>
+              </template>
+            </div>
+            <div class="segment-columns list-meta">
+              <span>播放</span><span>时间范围</span><span>时长</span><span>说话人</span>
+              <span>ASR 文本 · {{ filteredSegments.length }} / {{ result.segments.length }} 条</span>
+              <span>问题分类</span><span>操作</span>
+            </div>
           </div>
           <div v-if="playError" class="play-error">⚠ {{ playError }}</div>
           <div class="segment-list">
@@ -330,7 +355,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.toolbar input { width: 90px; }
+.toolbar input[type=number] { width: 90px; }
 .ws-header {
   display: flex;
   flex-direction: column;
@@ -355,13 +380,41 @@ onBeforeUnmount(() => {
 }
 .list-card {
   padding: 0;
-  overflow: hidden;
 }
-.list-meta {
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  font-size: 13px;
-  background: #fafafa;
+.list-meta { background: #f7f8fc; color: #596984; font-size: 12px; }
+.list-meta span:last-child { text-align: center; }
+.heading { flex-wrap:wrap; }
+.sticky { position: sticky; top: 0; z-index: 3; background: white; border-radius: 12px 12px 0 0; box-shadow: 0 1px var(--border); }
+.toolbar { padding: 14px 18px; }
+.toolbar select { max-width:100%; }
+.hide { display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
+.review-link { margin-left:auto; }
+.more { position:relative; }
+.more summary { list-style:none; cursor:pointer; padding:7px 12px; border:1px solid var(--border); border-radius:8px; }
+.more > div { position:absolute; right:0; top:calc(100% + 5px); padding:6px; display:grid; width:174px; background:white; border:1px solid var(--border); border-radius:10px; box-shadow:0 8px 32px #1726571c; }
+.more button { border:none; text-align:left; }
+.more button:hover { background:#f2f3ff; }
+.summary { display:grid; grid-template-columns:repeat(4,1fr) 1.6fr; color:var(--muted); padding:18px 8px; font-size:13px; }
+.summary > div { padding:0 clamp(12px,2vw,36px); border-right:1px solid var(--border); }
+.summary strong { display:block; color:var(--text); font-size:23px; margin-top:4px; }
+.summary .pass { color:#087353; }
+.summary .retry { color:#285dc8; }
+.summary .issues { color:#ba5712; }
+.summary .completion { border:0; align-self:center; }
+.completion b { color:var(--text); }
+.progress-track { margin-top:10px; }
+@media(max-width:900px) {
+  .list-meta { display:none; }
+  .summary { grid-template-columns:repeat(4,1fr); }
+  .completion { grid-column:1 / -1; margin-top:14px; }
+  .toolbar { padding:12px; }
+}
+@media(max-width:600px) {
+  .summary { grid-template-columns:repeat(2,1fr); gap:10px; }
+  .summary strong { font-size:19px; }
+  .review-link { margin-left:0; }
+  .sticky { position:relative; }
+  .more > div { right:auto; left:0; }
 }
 .play-error {
   padding: 8px 14px;

@@ -24,7 +24,7 @@ function onClick() {
 </script>
 
 <template>
-  <span class="speaker-tag" :class="{ clickable: clickable && !!speakerId }" :style="{ borderColor: color, color }" @click="onClick">
+  <span class="speaker-tag" :class="{ clickable: clickable && !!speakerId }" :style="{ '--speaker': color }" @click="onClick">
     {{ label }}
   </span>
 </template>
@@ -32,13 +32,14 @@ function onClick() {
 <style scoped>
 .speaker-tag {
   display: inline-block;
-  border: 1px solid;
+  color: color-mix(in srgb, var(--speaker) 68%, #172139);
+  background: color-mix(in srgb, var(--speaker) 8%, white);
   border-radius: 999px;
   padding: 1px 10px;
   font-size: 12px;
   line-height: 20px;
   white-space: nowrap;
-  max-width: 160px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }

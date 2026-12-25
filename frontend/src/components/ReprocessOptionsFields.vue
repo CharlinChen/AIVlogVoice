@@ -40,43 +40,44 @@ const effects = [
       </label>
     </div>
   </fieldset>
-  <details v-if="model.enhancement && config?.segment_enhancement && ((!skip && model.pre_enhance) || model.post_enhance)"
-           class="enhancement-details" open>
-    <summary>降噪设置</summary>
-    <fieldset :disabled="disabled" aria-label="降噪设置">
-      <div class="enhancement-grid">
-        <div>
-          <label :for="`${id}-enhancement-model`">降噪模型</label>
-          <select :id="`${id}-enhancement-model`" v-model="model.enhancement.model">
-            <option v-for="model in config.segment_enhancement.models" :key="model" :value="model">
-              {{ model }}
-            </option>
-          </select>
+  <template v-if="model.enhancement && config?.segment_enhancement && ((!skip && model.pre_enhance) || model.post_enhance)">
+    <div class="row wrap">
+      <label :for="`${id}-enhancement-model`">降噪模型</label>
+      <select :disabled="disabled" :id="`${id}-enhancement-model`" v-model="model.enhancement.model">
+        <option v-for="model in config.segment_enhancement.models" :key="model" :value="model">
+          {{ model }}
+        </option>
+      </select>
+    </div>
+    <details class="enhancement-details" :open="!allowSkip">
+      <summary>高级降噪设置</summary>
+      <fieldset :disabled="disabled" aria-label="高级降噪设置">
+        <div class="enhancement-grid">
+          <div>
+            <label :for="`${id}-enhancement-chunk-ms`">分块长度（ms）</label>
+            <input :id="`${id}-enhancement-chunk-ms`" v-model.number="model.enhancement.chunk_ms" type="number"
+                   min="1000" max="60000" step="1" />
+          </div>
+          <div>
+            <label :for="`${id}-enhancement-overlap-ms`">相邻块重叠（ms）</label>
+            <input :id="`${id}-enhancement-overlap-ms`" v-model.number="model.enhancement.overlap_ms" type="number"
+                   min="0" :max="Math.floor(model.enhancement.chunk_ms / 2)" step="1" />
+          </div>
+          <div>
+            <label :for="`${id}-enhancement-gain`">降噪前最大增益（dB）</label>
+            <input :id="`${id}-enhancement-gain`" v-model.number="model.enhancement.max_gain_db" type="number"
+                   min="0" max="24" step="0.1" />
+          </div>
+          <div>
+            <label :for="`${id}-enhancement-peak`">放大目标峰值（dBFS）</label>
+            <input :id="`${id}-enhancement-peak`" v-model.number="model.enhancement.peak_dbfs" type="number"
+                   min="-60" max="0" step="0.1" :disabled="!model.enhancement.max_gain_db" />
+          </div>
         </div>
-        <div>
-          <label :for="`${id}-enhancement-chunk-ms`">分块长度（ms）</label>
-          <input :id="`${id}-enhancement-chunk-ms`" v-model.number="model.enhancement.chunk_ms" type="number"
-                 min="1000" max="60000" step="1" />
-        </div>
-        <div>
-          <label :for="`${id}-enhancement-overlap-ms`">相邻块重叠（ms）</label>
-          <input :id="`${id}-enhancement-overlap-ms`" v-model.number="model.enhancement.overlap_ms" type="number"
-                 min="0" :max="Math.floor(model.enhancement.chunk_ms / 2)" step="1" />
-        </div>
-        <div>
-          <label :for="`${id}-enhancement-gain`">降噪前最大增益（dB）</label>
-          <input :id="`${id}-enhancement-gain`" v-model.number="model.enhancement.max_gain_db" type="number"
-                 min="0" max="24" step="0.1" />
-        </div>
-        <div>
-          <label :for="`${id}-enhancement-peak`">放大目标峰值（dBFS）</label>
-          <input :id="`${id}-enhancement-peak`" v-model.number="model.enhancement.peak_dbfs" type="number"
-                 min="-60" max="0" step="0.1" :disabled="!model.enhancement.max_gain_db" />
-        </div>
-      </div>
-      <p class="muted small enhancement-hint">最大增益为 0 时跳过降噪前放大。</p>
-    </fieldset>
-  </details>
+        <p class="muted small enhancement-hint">最大增益为 0 时跳过降噪前放大。</p>
+      </fieldset>
+    </details>
+  </template>
 </template>
 
 <style scoped>
@@ -105,8 +106,8 @@ fieldset label {
   grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
   gap: 12px;
 }
-.enhancement-grid input,
-.enhancement-grid select {
+.wrap select { max-width: 100%; }
+.enhancement-grid input {
   display: block;
   margin-top: 4px;
   min-width: 0;

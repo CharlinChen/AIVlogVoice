@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Icon from '../components/Icon.vue'
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteTask, getPublicConfig, listTasks, retryTask, uploadTask } from '../api/tasks'
@@ -227,19 +228,17 @@ onMounted(async () => {
 
 <template>
   <div class="page">
-    <header class="spread header">
-      <div>
-        <h1>AIVlogVoice</h1>
-        <div class="muted">
-          Vlog 音频自动降噪增强 · 频谱超分 · ASR 说话人分离 · 片段切分导出
-          <span v-if="config"> · 配置：{{ config.model_profile }} / {{ config.profile.enhance.model || '无增强' }} + {{ config.profile.asr.model }}</span>
-        </div>
-      </div>
-      <button @click="router.push('/')" title="刷新">刷新</button>
+    <header class="header row">
+      <span class="brand"><Icon name="wave" /></span>
+      <h1>AIVlogVoice</h1>
+      <span class="muted">音频工作台</span>
+      <small v-if="config" class="profile">默认配置 · {{ config.model_profile }} / {{ config.profile.enhance.model || '无增强' }} + {{ config.profile.asr.model }}</small>
     </header>
 
     <section class="card upload-card">
+      <UploadDropzone :disabled="false" @files="onFiles" />
       <div class="options">
+        <h2><Icon name="tune" /> 处理配置</h2>
         <div v-if="config && !config.processing_options" class="option-row">
           <label class="option-check"><input v-model="pre.enhance" type="checkbox" />识别前降噪 + 人声增强</label>
           <span class="muted">当前后端仅支持识别前降噪，重启后端后可分别设置预处理和后处理。</span>
@@ -261,7 +260,7 @@ onMounted(async () => {
           </label>
         </div>
         <div v-if="config?.processing_options" class="muted processing-note">
-          预处理用于识别前的整段音频。说话人片段继承已勾选项，只补做其余选中的后处理。
+          预处理应用于整段录音，后处理仅补做各片段尚未执行的步骤。
           <span v-if="asrEngine === 'moss'">MOSS 未识别片段固定放大、降噪后补识别一次，不受以上选项影响。</span>
         </div>
         <div v-if="config?.segment_enhancement" class="option-row">
@@ -296,11 +295,10 @@ onMounted(async () => {
             <button class="small" :disabled="mossStopping || mossStatus?.state === 'stopped' || mossStatus?.busy" @click="onStopMoss">
               停止 vLLM 服务
             </button>
-            <span class="muted">MOSS 识别时按需启动，补识别结束后自动停止本服务启动的 vLLM，释放显存供后处理使用</span>
+            <span class="muted">MOSS 按需启动，识别完成后自动释放本服务占用的显存。</span>
           </div>
         </div>
       </div>
-      <UploadDropzone :disabled="false" @files="onFiles" />
       <div v-if="uploads.length" class="uploads">
         <div v-for="(u, i) in uploads" :key="i" class="upload-item">
           <div class="spread">
@@ -319,7 +317,8 @@ onMounted(async () => {
 
     <section class="card list-card">
       <div class="spread section-head">
-        <h2>任务列表</h2>
+        <h2>任务列表 <span class="badge">{{ tasks.length }}</span></h2>
+        <button class="subtle" @click="refreshTasks(); refreshMossStatus()"><Icon name="refresh" />刷新</button>
         <span v-if="polling.paused.value" class="muted">
           连接中断，<button class="link" @click="polling.start()">重试</button>
         </span>
@@ -330,15 +329,17 @@ onMounted(async () => {
       <div v-if="loading" class="muted">加载中…</div>
       <div v-else-if="!tasks.length" class="muted empty">暂无任务，请上传音频文件开始处理</div>
       <div v-else class="task-list">
+        <div class="task-labels muted"><span>文件名</span><span>时长</span><span>状态</span><span>处理配置</span><span>创建时间</span><span>操作</span></div>
         <div v-for="task in tasks" :key="task.task_id" class="task-row">
           <div class="task-main">
             <div class="row task-title">
               <strong class="filename">{{ task.filename }}</strong>
               <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
               <span class="badge" :class="`status-${task.status}`">{{ STATUS_LABEL[task.status] || task.status }}</span>
-              <span v-if="task.options && task.options.asr_engine" class="badge option-badge">{{ optionLabel(task) }}</span>
-              <span v-if="task.options?.enhance_model && (task.options.pre_enhance || task.options.post_enhance)"
-                    class="badge option-badge">{{ task.options.enhance_model }}</span>
+              <div class="config-summary">
+                <span v-if="task.options?.asr_engine">{{ optionLabel(task) }}</span>
+                <small v-if="task.options?.enhance_model && (task.options.pre_enhance || task.options.post_enhance)" class="muted">{{ task.options.enhance_model }}</small>
+              </div>
               <span class="muted task-time">{{ formatDateTime(task.created_at) }}</span>
             </div>
             <div v-if="task.status === 'running' || task.status === 'queued'" class="task-progress">
@@ -349,13 +350,13 @@ onMounted(async () => {
             </div>
           </div>
           <div class="task-actions">
-            <button v-if="task.status === 'done' || task.status === 'running'" class="primary" @click="openTask(task)">
+            <button v-if="task.status === 'done' || task.status === 'running'" class="soft" @click="openTask(task)">
               {{ task.status === 'done' ? '进入' : '查看进度' }}
             </button>
             <CancelTaskButton v-if="task.status === 'queued' || task.status === 'running'" :task-id="task.task_id"
               @cancelled="onCancelled" @error="showToast($event, true)" />
             <button v-if="task.status === 'failed' || task.status === 'interrupted' || task.status === 'cancelled'" class="primary" @click="onRetry(task.task_id)">重试</button>
-            <button v-if="task.status !== 'queued' && task.status !== 'running'" class="danger" @click="onDelete(task)">删除</button>
+            <button v-if="task.status !== 'queued' && task.status !== 'running'" class="subtle remove" title="删除任务" :aria-label="'删除 '+task.filename" @click="onDelete(task)"><Icon name="trash" /></button>
           </div>
         </div>
       </div>
@@ -454,10 +455,8 @@ button.link {
 .options {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-bottom: 14px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  gap: 13px;
+  min-width: 0;
 }
 .option-row {
   display: flex;
@@ -468,7 +467,7 @@ button.link {
 .option-label {
   font-size: 13px;
   font-weight: 600;
-  min-width: 160px;
+  min-width: 82px;
 }
 .option-check {
   display: inline-flex;
@@ -479,7 +478,7 @@ button.link {
 }
 .processing-grid {
   display: grid;
-  grid-template-columns: 160px max-content max-content max-content;
+  grid-template-columns: 82px max-content max-content max-content;
   align-items: center;
   gap: 10px 12px;
 }
@@ -521,5 +520,44 @@ button.small {
   padding: 8px 12px;
   border-radius: 6px;
   margin-bottom: 10px;
+}
+.brand { background: var(--primary); color: white; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; }
+.brand .ui-icon { width: 26px; height: 26px; }
+.header { margin-bottom: 22px; flex-wrap: wrap; }
+.header h1 { margin: 0; }
+.profile { margin-left:auto; color:var(--muted); overflow-wrap:anywhere; }
+@media(max-width:760px) { .profile { display:none; } }
+.header .muted { padding-left: 14px; border-left: 1px solid var(--border); }
+.upload-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(530px, 1.25fr); gap: 26px; }
+.uploads { grid-column: 1 / -1; }
+.options h2 .ui-icon { color: var(--primary); margin-right: 4px; }
+.option-radios, .moss-status { flex: 1 1 270px; }
+.moss-row { padding-top: 12px; border-top: 1px solid var(--border); }
+.moss-status .muted:last-child { font-size: 12px; }
+.section-head .badge { background: #edeefe; color: var(--primary-dark); margin-left: 6px; }
+.config-summary { font-size: 13px; color: #42516b; }
+.config-summary small { display: block; margin-top: 3px; font-size: 12px; }
+.task-actions .remove:hover { background: #fff0f2; color: var(--danger); }
+.task-labels { display: none; }
+@media (min-width: 1060px) {
+  .task-row, .task-labels { display: grid; grid-template-columns: minmax(180px,1fr) 78px 82px minmax(275px,1.35fr) 136px 146px; gap: 14px; padding: 14px 12px; }
+  .task-labels { background: #f6f8fc; font-size: 12px; border-radius: 8px; padding-block: 10px; }
+  .task-labels span:last-child { text-align: right; padding-right: 12px; }
+  .task-main, .task-title { display: contents; }
+  .task-row .badge { justify-self: start; }
+  .task-actions { grid-column: 6; grid-row: 1; justify-content: flex-end; }
+  .task-error, .task-progress { grid-column: 1 / -1; }
+  .task-row:hover { background: #fafbff; }
+}
+@media (max-width: 1059px) {
+  .upload-card { grid-template-columns: minmax(0, 1fr); }
+  .task-row, .task-actions { flex-wrap: wrap; }
+  .task-main { flex-basis: 420px; }
+  .filename, .option-row select { max-width: 100%; }
+}
+@media (max-width: 500px) {
+  .processing-grid { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .processing-grid .option-label { grid-column: 1 / -1; }
+  .option-check input { flex: none; }
 }
 </style>
