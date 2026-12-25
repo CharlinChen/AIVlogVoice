@@ -18,12 +18,12 @@
 
 说明：
 - 首次真正执行任务（非 `AIVLOG_FAKE_MODELS=1`）时按需自动下载；模型在 worker 线程内懒加载，第一次任务会额外耗时。
-- ClearerVoice 模型走 HuggingFace（`huggingface_hub.snapshot_download`，`repo_id=f"alibabasglab/{model_name}"`）。若本机 `huggingface.co` 不可直连，启动前设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`（或 Windows PowerShell `$env:HF_ENDPOINT="https://hf-mirror.com"`），代码会把 checkpoint 落到 `data/models/clearvoice/checkpoints/<模型名>/`。
+- ClearerVoice 模型走 HuggingFace（`huggingface_hub.snapshot_download`，`repo_id=f"alibabasglab/{model_name}"`）。若无法直接访问 `huggingface.co`，可在启动前设置可信镜像，例如：`export HF_ENDPOINT=https://hf-mirror.com`（或 Windows PowerShell `$env:HF_ENDPOINT="https://hf-mirror.com"`），代码会把 checkpoint 落到 `data/models/clearvoice/checkpoints/<模型名>/`。
 - FunASR 模型默认走 ModelScope（`AutoModel(..., hub="ms")`，`modelscope` 自动下载）；缓存由 `MODELSCOPE_CACHE` 控制，默认 `<model_cache_dir>/modelscope`（即 `data/models/modelscope`）。如需改用 HuggingFace 对应仓库，可在 `AutoModel` 传 `hub="hf"`（本项目默认 `ms`，不要求）。
 - 手动预置模型的两种方式：
   1. 直接按上表把文件放到缓存目录（ClearerVoice 需要 `last_best_checkpoint` 及其中列出的 `.pt` 权重；FunASR 需要 `snapshots/master` 下的 `config.yaml`/`model.pt` 等文件）；
   2. 或预下载后通过环境变量指向：`MODELSCOPE_CACHE=/path/to/modelscope`、`HF_HOME=/path/to/huggingface`（`HF_HUB_CACHE` 同理）；`storage.model_cache_dir` 可改 ClearerVoice 根目录。
-- 代理/网络：`HF_ENDPOINT=https://hf-mirror.com` 仅影响 HuggingFace；ModelScope 直连即可。首次下载总量约 4.4 GB（FRCRN 154 MB + SR 2.1 GB + paraformer 953 MB + punc 1.2 GB + cam++ 28 MB + vad 4 MB），请预留磁盘空间。
+- 代理/网络：`HF_ENDPOINT=https://hf-mirror.com` 仅影响 HuggingFace；ModelScope 的连接需单独检查。首次下载总量约 4.4 GB（FRCRN 154 MB + SR 2.1 GB + paraformer 953 MB + punc 1.2 GB + cam++ 28 MB + vad 4 MB），请预留磁盘空间。
 
 ## 配置
 

@@ -4,10 +4,10 @@
 
 | 组件 | 要求 | 备注 |
 |---|---|---|
-| OS | Windows 11（开发/演示机，RTX 4060 Laptop 8GB）；Linux 亦可 | 后端代码不依赖平台特性 |
+| OS | Windows 11；Linux 亦可 | 后端代码不依赖平台特性 |
 | Python | 3.12（已有 `.venv`） | `pip install -e .` 或 `uv` |
 | ffmpeg / ffprobe | 系统 PATH（已验证 ffmpeg 8.1.1 存在） | 子进程调用；配置 `ffmpeg.bin`/`ffprobe.bin` 可覆盖 |
-| GPU | CUDA 可用；演示机 8GB 显存 | 模型显存合计可能超 8GB 时按阶段加载/释放（见 01 §11） |
+| GPU | CUDA 可用；以下以 8GB 显存为例 | 模型显存合计可能超 8GB 时按阶段加载/释放（见 01 §11） |
 | Node.js | ≥18 + pnpm/npm（前端构建） | 生产可由 FastAPI 托管 `frontend/dist` 静态文件 |
 | ClearerVoice | `pip install clearvoice` | 模型首次运行自动下载到缓存目录 |
 | FunASR | `pip install funasr modelscope` | 同上 |
@@ -27,7 +27,7 @@ dependencies = [
 dev = ["pytest==9.2.0", "httpx==0.29.0"]
 ```
 
-版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29、vLLM 0.35.0 Windows wheel 元数据（`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers<5.26.0,>=5.16.1`）。GPU 版 torch 从 `https://download.pytorch.org/whl/cu132` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）。`transformers` 被 vLLM 的 `<5.26` 上限钉到 `5.25.1`。安装命令（含 `constraints.txt` 与 `overrides.txt`）见 [安装指南](../installation.md#安装)。
+版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29、vLLM 0.35.0 Windows wheel 元数据（`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers<5.26.0,>=5.16.1`）。GPU 版 torch 从 `https://download.pytorch.org/whl/cu132` 安装。`transformers` 被 vLLM 的 `<5.26` 上限钉到 `5.25.1`。安装命令（含 `constraints.txt` 与 `overrides.txt`）见 [安装指南](../installation.md#安装)。
 
 模型缓存：`storage.model_cache_dir`（默认 `./data/models`）下 `clearvoice/checkpoints/<模型名>`、`modelscope/`、`moss-transcribe-diarize/`（vLLM 用的 MOSS 权重）；HuggingFace 不可直连时设置 `HF_ENDPOINT=https://hf-mirror.com`。
 

@@ -1,6 +1,6 @@
 # ai_read_this.md
 
-> 每次开始编码/实现类任务前先读本文件；它是对接手的唯一入口，记录项目定位、文档权威层级、当前进度与不可破的约定。文档之间有冲突时按第 2 节裁决。
+> 本文件供开发者和 AI 助手了解项目定位、文档层级、实现进度与开发约定。文档之间有冲突时参见第 2 节。
 
 ## 1. 项目简介
 
@@ -28,7 +28,7 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 - 设计文档不写「变更 / 新增」之类历史措辞——交付物只有最终代码与最终设计。
 - 原始需求与讨论参考方案：`docs/requirements/原始需求.md`、`docs/discussion/vlog_audio_processing_solution.md`（技术选型出处）。
 
-## 3. 已确认决策（需求方 2026-12-20 确认）
+## 3. 已确认决策（2026-12-20）
 
 | # | 问题 | 决策 |
 |---|---|---|
@@ -54,15 +54,15 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 
 **第一版已实现（后端 + 前端 + 测试 + 真实模型 GPU 端到端验证通过）。**
 
-- 依赖已装入 `.venv`（**单一合并环境**，传统管线与 vLLM 共用）：`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers==5.25.1`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi==0.168.3`、`vllm==0.35.0`（Windows 社区 wheel，`SystemPanic/vllm-windows`）等（见 `pyproject.toml`）。复刻命令与环境坑（Windows UTF-8、`VLLM_CUDART_SO_PATH`、8GB 显存 `--limit-mm-per-prompt`、`opencv-python-headless`/`fastapi` overrides 等）见 [安装指南](docs/installation.md#安装)，**复刻环境前必读**。
-- 决议记录（2026-12-21，MOSS-Transcribe-Diarize 已接入）：任务级选项 `enhance`（预处理/降噪开关，可在上传页勾选）与 `asr_engine`（`funasr` VAD+ASR / `moss` MOSS-ASR 二选一）见 `06-moss-asr.md`；MOSS 方案 5 分钟分块 + 10s 重叠 + 跨块参考音频（每说话人一句 3s 间隔静音、5s 倍数凑整、短提示词）沿用 S01/S02 编号，且以 MOSS 切分为准（不套桥接/拆句/边界吸附）；vLLM 服务由后端按需拉起常驻、页面按钮/POST 停止、切回 FunASR 任务前自动停止。实测：降噪（FRCRN_SE_16K）对 MOSS 是拖累（用户决定勾选则照用）；10 分钟音频 MOSS 端到端通过、跨块说话人编号一致；5 分钟片段 vLLM ~8~10s vs Transformers ~62s。
+- 依赖环境使用 `.venv`（**单一合并环境**，传统管线与 vLLM 共用）：`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers==5.25.1`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi==0.168.3`、`vllm==0.35.0`（Windows 社区 wheel，`SystemPanic/vllm-windows`）等（见 `pyproject.toml`）。复刻命令与环境坑（Windows UTF-8、`VLLM_CUDART_SO_PATH`、8GB 显存 `--limit-mm-per-prompt`、`opencv-python-headless`/`fastapi` overrides 等）见 [安装指南](docs/installation.md#安装)，**复刻环境前必读**。
+- 决议记录（2026-12-21，MOSS-Transcribe-Diarize 已接入）：任务级选项 `enhance`（预处理/降噪开关，可在上传页勾选）与 `asr_engine`（`funasr` VAD+ASR / `moss` MOSS-ASR 二选一）见 `06-moss-asr.md`；MOSS 方案 5 分钟分块 + 10s 重叠 + 跨块参考音频（每说话人一句 3s 间隔静音、5s 倍数凑整、短提示词）沿用 S01/S02 编号，且以 MOSS 切分为准（不套桥接/拆句/边界吸附）；vLLM 服务由后端按需拉起常驻、页面按钮/POST 停止、切回 FunASR 任务前自动停止。实测：测试样本中 FRCRN_SE_16K 降噪降低了 MOSS 识别效果，是否降噪由任务配置决定；10 分钟音频 MOSS 端到端通过、跨块说话人编号一致；5 分钟片段 vLLM ~8~10s vs Transformers ~62s。
   - 关键坑：MOSS 参考前缀块**只用默认转写提示词、不追加任何指令**（实测模型照常输出时间戳并把参考段按序标成 S01/S02，后处理按记录的 `ref_total_ms` 丢弃；长指令"沿用编号/不要转写/跳过"反而会丢时间戳格式 → diarized 解析 400）。
-- 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（本地克隆，已加入 `.gitignore`）。
-- 模型缓存：`data/models/clearvoice/checkpoints/{FRCRN_SE_16K,MossFormer2_SR_48K}`、`data/models/modelscope/models/`（paraformer-zh/fsmn-vad/ct-punc/cam++）、`data/models/moss-transcribe-diarize/`（MOSS-Transcribe-Diarize 1.8GB，vLLM 用）；`huggingface.co` 直连不可达时用 `HF_ENDPOINT=https://hf-mirror.com`。
+- 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（可选的本地克隆目录，已加入 `.gitignore`，仓库不包含这些源码）。
+- 模型缓存：`data/models/clearvoice/checkpoints/{FRCRN_SE_16K,MossFormer2_SR_48K}`、`data/models/modelscope/models/`（paraformer-zh/fsmn-vad/ct-punc/cam++）、`data/models/moss-transcribe-diarize/`（MOSS-Transcribe-Diarize 1.8GB，vLLM 用）；`huggingface.co` 无法访问时可通过 `HF_ENDPOINT` 指定可信镜像。
 - 测试：`tests/` 共 70 项，假模型模式（`AIVLOG_FAKE_MODELS=1`）全部通过（含 `tests/test_moss.py`：任务选项、分块/参考音频/说话人映射、MOSS 假模型全流程与未识别片段补跑）。
 - 真实模型端到端已实测：上传 → 预处理 → FRCRN_SE_16K 增强（16k）→ FunASR（paraformer-zh+fsmn-vad+ct-punc+cam++ 聚类，16k）→ 连续化/拆句/边界吸附 → 逐片段 MossFormer2_SR_48K 升采样（16k→48k）+ 响度归一 + MP3 编码分说话人目录 → `result.json`；片段重处理与导出 JSON 也已在 GPU 服务上跑通。
 - 前端 `frontend/`（Vue 3 + Vite + TypeScript）已实现三条路由（上传/任务列表、工作区片段列表、片段编辑页），`npm run build` 通过并被 FastAPI 静态托管；已用浏览器实测上传、列表、播放、筛选、编辑保存、重处理、导出下载。
-- 环境：Python 3.12.13、ffmpeg/ffprobe 8.1.1、Node v24.16、RTX 4060 Laptop 8GB（CUDA 可用）。
+- 环境要求与安装步骤见[安装指南](docs/installation.md)。
 
 ### 设计文档索引
 
@@ -116,12 +116,9 @@ AIVlogVoice/
 
 ## 6. 常用命令（实现后生效）
 
-> 依赖用 `uv` 管理；**复刻/重建环境按 [安装指南](docs/installation.md#安装)的完整命令与[环境排障](docs/installation.md#环境排障)列表执行**（含 cu132 源、`constraints.txt`/`overrides.txt`、vLLM Windows wheel 与启动环境变量），不要只执行裸 `uv pip install -e .`。本机 `.venv` 已合并好，可直接 `.venv/Scripts/python`。运行后端前确保 ffmpeg 在 PATH。
+> 依赖用 `uv` 管理；**复刻/重建环境按 [安装指南](docs/installation.md#安装)的完整命令与[环境排障](docs/installation.md#环境排障)列表执行**（含 cu132 源、`constraints.txt`/`overrides.txt`、vLLM Windows wheel 与启动环境变量），不要只执行裸 `uv pip install -e .`。安装完成后，Windows 下使用 `.venv/Scripts/python`。运行后端前确保 ffmpeg 在 PATH。
 
 ```bash
-# 安装依赖（.venv；完整命令见 docs/installation.md）
-uv pip install -e .   # 已装好时无需重跑；重建环境用 docs/installation.md 的完整命令
-
 # 后端开发
 .venv/Scripts/python -m uvicorn backend.main:app --reload --port 28736
 # 前端开发
@@ -143,27 +140,19 @@ AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 287
 
 ## 7. 编码注意事项
 
-- **.env 安全**：`.env` 里可能有 API key / 凭证，禁止直接读取此文件，只读 `.env.example` 模板替代；密钥只走环境变量，不在代码中硬编码、不在日志/回复中回显。（本机已有 `.venv`，以 `pyproject.toml` + `uv` 管理依赖）
-- 任何项目开始前必须向用户确认理解是否出现偏差；用户提需求后先复述、再阐述现状、最后说明理解与可能的困难。
-- 当用户质疑功能、代码、BUG 时，可能是需求和用户理解不一致，因此和用户讨论时先抛出这个问题是在哪个需求下的。
+- **.env 安全**：`.env` 里可能有 API key / 凭证，禁止直接读取此文件，只读 `.env.example` 模板替代；密钥只走环境变量，不在代码中硬编码、不在日志/回复中回显。
 - 文件命名**禁止**出现 `phaseX`（如 `phase2`、`phase_2`）等阶段性标识。文件名应反映功能含义，而非开发阶段。
-- 任何代码修改前，先说明改哪里、怎么改、为什么，经人类同意后再动手；不要擅自修改未确认的方案。
-- 在实施过程中如果遇到设计上没有提到的问题，需要立即停下来和人类商议，不要私自决定方案（尤其涉及目录组织、接口设计、技术选型、命名约定等结构性决策）。
+- 对涉及公开接口、数据格式或技术选型的重大变更，建议先在 Issue 或 PR 中说明影响和兼容方案。
 - 在实施过程中，如果修改了设计，需要同步修改 `docs/design/` 下的文件，时刻保持代码和设计一致。改动设计后设计文档里不写「变更」「新增」这类历史措辞——交付物只有最终代码与最终设计。
 - 当单元测试失败时，需要率先检查是不是功能代码的问题、需求理解是不是有偏差，而不是去改测试用例的代码。
-- 代码改动超过 200 行时（提示词和文档改动不算代码）需要创建子任务做 code review；返回的 review 结果需确认是否真为 BUG，确认 BUG 时先看 `docs/` 设计是否有漏洞，有则向人类确认。
-- 代码改动超过 300 行时，还需要额外创建子任务审核代码结构是否合理（功能模块划分是否重叠、有无死代码等代码结构问题）；子任务不依赖上下文。
-- 派子智能体（Agent）审核/调研时若报 `503 No available channel for model ...`：是 `~/.claude/settings.json` 的 `CLAUDE_CODE_SUBAGENT_MODEL` 残留指向已删的模型通道，派 Agent 时显式传 `model: "fable"` 绕过。（其他可用模型：Opus -> deepseek-flash、Haiku -> glm-3.5-flash）
-- 查 BUG 时考虑加日志让用户复现，而不是瞎猜代码漏洞。
-- 实施过程中可以参考 `docs/discussion/` 下的讨论方案（如 `vlog_audio_processing_solution.md` 的技术选型、模型调用示例），但讨论方案是历史过程产物，与 `docs/requirements/原始需求.md` 或 `docs/design/` 有差异时以需求与 design 为准；遇到差异需与人类确认。
+- 代码审查时关注功能回归、模块职责和重复实现。排查问题时记录复现步骤，必要时补充脱敏日志。
+- 实施过程中可以参考 `docs/discussion/` 下的讨论方案（如 `vlog_audio_processing_solution.md` 的技术选型、模型调用示例），但讨论方案是历史过程产物，与 `docs/requirements/原始需求.md` 或 `docs/design/` 有差异时以需求与 design 为准。
 - `docs/design/` 是开发设计文档，但可能不够细、有遗漏，务必先读 `docs/requirements/原始需求.md` 与 `docs/design/00-overview.md`，并按其索引阅读相关主题文档；前端与后端对接以 `docs/design/02-backend-framework.md` §6（API 契约）和 `docs/design/04-data-model-and-export.md`（数据模型与导出 schema）为准，这两份比其它文档更具体，务必阅读。
 - 代码编写过程中如果发现设计文档细节需要补充，反过来补充 `docs/design/` 对应文档；交付新功能后同步更新本文件（目录结构、进度、约定）。
-- 修复代码的过程中，如果出现较大的设计变动或结构调整，可考虑直接重写文件。
-- 代码中禁止使用无关紧要的 Unicode emoji characters。
 
-## 8. 接入开发前要做的第一件事
+## 8. 开发前检查
 
 1. 读本文件 → 读 `docs/requirements/原始需求.md` → 读 `docs/design/00-overview.md` 及相关主题文档
-2. 补齐依赖（`pyproject.toml` 目前 `dependencies = []`），安装 ClearerVoice / FunASR / torch(CUDA) / fastapi 等
-3. 按 `docs/design/00-overview.md` §5 模块清单与 `docs/design/05-deployment-and-testing.md` §4 测试计划实现；实现中若遇到设计未覆盖的问题，立即停下来与人类商议，不要自行决定
+2. 按[安装指南](docs/installation.md)检查依赖和开发环境。
+3. 参考 `docs/design/00-overview.md` §5 模块清单与 `docs/design/05-deployment-and-testing.md` §4 测试计划实现并验证功能。
 4. 修改设计时同步改 `docs/design/`；交付新功能后同步更新本文件（目录结构、进度、约定）

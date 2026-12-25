@@ -61,7 +61,7 @@ Windows 完成安装后，双击项目根目录的 `start.bat`。脚本使用项
 
 ## 环境排障
 
-1. **vLLM 官方不支持原生 Windows**，必须用社区移植版 `SystemPanic/vllm-windows` 的 v0.35.0 wheel；该 wheel 只提供 `cp312` + CUDA 13.2 + `torch 2.14.1+cu132`（RTX 30/40/50 系可用）。本机驱动要求 CUDA UMD ≥ 13.2（本机 617.71 / 13.4）。
+1. **vLLM 官方不支持原生 Windows**，必须用社区移植版 `SystemPanic/vllm-windows` 的 v0.35.0 wheel；该 wheel 只提供 `cp312` + CUDA 13.2 + `torch 2.14.1+cu132`（RTX 30/40/50 系可用）。请确认显卡驱动支持 CUDA UMD ≥ 13.2。
 2. **`vllm serve` 在 Windows 控制台会因 GBK 编码崩溃**（打印 banner 时 `UnicodeEncodeError`）。启动前设置 `PYTHONUTF8=1 PYTHONIOENCODING=utf-8`。
 3. **8GB 显存启动 vLLM 加载 MOSS 必须限制 profiling 用的虚拟音频长度**：vLLM 内置的 MOSS 实现在显存 profiling 时生成 90 分钟虚拟音频（`MAX_AUDIO_DURATION_S = 90*60`），8GB 卡上会得到负的 KV cache 预算（`No available memory for the cache blocks`）。用 `--limit-mm-per-prompt '{"audio":{"count":1,"length":160000}}'`（160000 samples = 10 秒 @16k，实测 8GB 显存可启动，KV cache 约 4.4 GiB；更大的值按显存调）绕过，无需改 `site-packages`。
 4. **Windows 要求 `VLLM_CUDART_SO_PATH`**：指向 `<venv>/Lib/site-packages/nvidia/cu13/bin/x86_64/cudart64_13.dll`（或 `torch/lib/cudart64_13.dll`）。
@@ -71,7 +71,7 @@ Windows 完成安装后，双击项目根目录的 `start.bat`。脚本使用项
 8. **vLLM 会拖带 `transformers<5.26`**：原项目传递解析到的是 `transformers 5.27.1`，合并后被钉到 `5.25.1`；FunASR 原生态模型与 ClearerVoice 实测正常。若后续引入依赖 `transformers>=5.26` 的新模型，会与该上限冲突。
 9. **`flashinfer-python` 等 Windows 依赖来自 GitHub release 直链**（`SystemPanic/flashinfer-windows`、`SystemPanic/quack-windows`）；GitHub 不可达时安装会失败，需要代理。
 10. **ClearerVoice 下载路径受当前目录影响**：ClearerVoice 以**进程当前工作目录**下的 `checkpoints/<模型名>` 为默认 `checkpoint_dir`。本项目 `models.py` 在加载前 `os.chdir(<model_cache_dir>/clearvoice)` 规避了这一点；自己写脚本加载 ClearerVoice 时务必同样设置（或在 `data/models/clearvoice/` 下运行），否则会在项目根目录重新下载一份约 2.2GB 的 `checkpoints/`。
-11. **`HF_ENDPOINT=https://hf-mirror.com` 仅影响 HuggingFace**：ClearerVoice 与 vLLM 拉模型都走 HF；ModelScope（FunASR）直连。本机 `huggingface.co` 直连不可达时必须设这个镜像，否则 ClearerVoice 首次下载失败。
+11. **`HF_ENDPOINT` 仅影响 Hugging Face**。若无法直接访问 Hugging Face，可设置可信镜像，示例见[模型下载](configuration.md#模型下载)。FunASR 默认使用 ModelScope，需单独检查其网络连接。
 12. **`pyproject.toml` 显式声明包发现范围**：`[tool.setuptools.packages.find] include = ["backend*"]`，避免 setuptools 自动发现把 `data/`、`frontend/`、`参考仓库代码/` 等顶层目录当包导致 `-e .` 失败；`[build-system]` 使用 `setuptools>=77`。
 
 ## 手动启动 vLLM
