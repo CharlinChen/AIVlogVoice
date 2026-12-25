@@ -27,15 +27,15 @@ dependencies = [
 dev = ["pytest==9.2.0", "httpx==0.29.0"]
 ```
 
-版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29、vLLM 0.35.0 Windows wheel 元数据（`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers<5.26.0,>=5.16.1`）。GPU 版 torch 从 `https://download.pytorch.org/whl/cu132` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）。`transformers` 被 vLLM 的 `<5.26` 上限钉到 `5.25.1`。安装命令（含 `constraints.txt` 与 `overrides.txt`）见 `README.md`「安装」一节。
+版本依据：ClearerVoice-Studio `clearvoice/pyproject.toml`（`torch>=2.0.1`, `torchaudio>=2.0.2`, `numpy>=1.24.3,<2.0`, `librosa==0.10.2.post1`, `soundfile==0.12.1`）、FunASR `funasr/version.txt` = 1.4.29、vLLM 0.35.0 Windows wheel 元数据（`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers<5.26.0,>=5.16.1`）。GPU 版 torch 从 `https://download.pytorch.org/whl/cu132` 安装（本机驱动 617.71 / CUDA 13.4 已实测可用）。`transformers` 被 vLLM 的 `<5.26` 上限钉到 `5.25.1`。安装命令（含 `constraints.txt` 与 `overrides.txt`）见 [安装指南](../installation.md#安装)。
 
 模型缓存：`storage.model_cache_dir`（默认 `./data/models`）下 `clearvoice/checkpoints/<模型名>`、`modelscope/`、`moss-transcribe-diarize/`（vLLM 用的 MOSS 权重）；HuggingFace 不可直连时设置 `HF_ENDPOINT=https://hf-mirror.com`。
 
 ### 1.2 vLLM（MOSS-Transcribe-Diarize）与 Windows 注意事项
 
-vLLM 0.35.0 内置 `MossTranscribeDiarizeForConditionalGeneration`（`vllm/model_executor/models/moss_transcribe_diarize.py`），以 OpenAI 兼容 `/v1/audio/transcriptions` 提供转写（`response_format=diarized_json` 返回带 `start/end/speaker/text` 的 `segments`）。主流程接入方式（MOSS-ASR 方案、vLLM 服务生命周期）见 `06-moss-asr.md`；启动命令与实测数据见 `README.md`。
+vLLM 0.35.0 内置 `MossTranscribeDiarizeForConditionalGeneration`（`vllm/model_executor/models/moss_transcribe_diarize.py`），以 OpenAI 兼容 `/v1/audio/transcriptions` 提供转写（`response_format=diarized_json` 返回带 `start/end/speaker/text` 的 `segments`）。主流程接入方式（MOSS-ASR 方案、vLLM 服务生命周期）见 `06-moss-asr.md`；启动命令与实测数据见[手动启动 vLLM](../installation.md#手动启动-vllm)。
 
-Windows / 8GB 显存要点（完整列表见 `README.md`「环境坑」）：
+Windows / 8GB 显存要点（完整列表见 [环境排障](../installation.md#环境排障)）：
 
 - 官方 vLLM 不支持原生 Windows，用社区 wheel（`SystemPanic/vllm-windows`）；启动需 `PYTHONUTF8=1`（控制台 GBK 编码问题）与 `VLLM_CUDART_SO_PATH`（指向 `cudart64_13.dll`）。
 - MOSS 实现的显存 profiling 用 `MAX_AUDIO_DURATION_S = 90*60` 的虚拟音频；8GB 显存下 KV cache 预算为负导致启动失败。启动参数加 `--limit-mm-per-prompt '{"audio":{"count":1,"length":160000}}'` 限制 profiling 虚拟音频长度（不改 `site-packages`）。

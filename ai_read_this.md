@@ -44,7 +44,7 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 
 - 后处理见设计 01 §9.3。主任务补识别结束后释放本工作区管理的 vLLM。降噪和超分共享单一 GPU 执行线程，CPU 线程池负责切片和编码，逐段记录断点。
 
-- Windows 双击 `start.bat` 启动。已有 `data/processing-preview/workspaces` 且无显式配置或数据目录时使用 28737，详见 README。启动器会重试上次退出时仍在运行或排队且本次判定中断的任务。
+- Windows 双击 `start.bat` 启动。已有 `data/processing-preview/workspaces` 且无显式配置或数据目录时使用 28737，详见[运行说明](docs/installation.md#运行)。启动器会重试上次退出时仍在运行或排队且本次判定中断的任务。
 - MOSS 补识别逐段放大降噪后合并为最长 5 分钟的正文，整数秒起始，至少 1 秒静音。支持按批复用响应和兼容旧版逐段断点，详见设计 06 §2.7。
 - 片段编辑重处理与分段优化中的 MOSS 识别使用普通转写 JSON，从 `text` 读取识别结果，详见设计 06 §4。
 
@@ -54,7 +54,7 @@ docs/discussion/*.md             （历史讨论，不作为开发依据）
 
 **第一版已实现（后端 + 前端 + 测试 + 真实模型 GPU 端到端验证通过）。**
 
-- 依赖已装入 `.venv`（**单一合并环境**，传统管线与 vLLM 共用）：`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers==5.25.1`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi==0.168.3`、`vllm==0.35.0`（Windows 社区 wheel，`SystemPanic/vllm-windows`）等（见 `pyproject.toml`）。复刻命令与环境坑（Windows UTF-8、`VLLM_CUDART_SO_PATH`、8GB 显存 `--limit-mm-per-prompt`、`opencv-python-headless`/`fastapi` overrides 等）见 `README.md`「安装」一节，**复刻环境前必读**。
+- 依赖已装入 `.venv`（**单一合并环境**，传统管线与 vLLM 共用）：`torch==2.14.1+cu132`、`torchaudio==2.11.1+cu132`、`torchvision==0.29.2+cu132`、`transformers==5.25.1`、`numpy==1.26.4`、`clearvoice==0.1.2`、`funasr==1.4.29`、`modelscope==1.40.3`、`fastapi==0.168.3`、`vllm==0.35.0`（Windows 社区 wheel，`SystemPanic/vllm-windows`）等（见 `pyproject.toml`）。复刻命令与环境坑（Windows UTF-8、`VLLM_CUDART_SO_PATH`、8GB 显存 `--limit-mm-per-prompt`、`opencv-python-headless`/`fastapi` overrides 等）见 [安装指南](docs/installation.md#安装)，**复刻环境前必读**。
 - 决议记录（2026-12-21，MOSS-Transcribe-Diarize 已接入）：任务级选项 `enhance`（预处理/降噪开关，可在上传页勾选）与 `asr_engine`（`funasr` VAD+ASR / `moss` MOSS-ASR 二选一）见 `06-moss-asr.md`；MOSS 方案 5 分钟分块 + 10s 重叠 + 跨块参考音频（每说话人一句 3s 间隔静音、5s 倍数凑整、短提示词）沿用 S01/S02 编号，且以 MOSS 切分为准（不套桥接/拆句/边界吸附）；vLLM 服务由后端按需拉起常驻、页面按钮/POST 停止、切回 FunASR 任务前自动停止。实测：降噪（FRCRN_SE_16K）对 MOSS 是拖累（用户决定勾选则照用）；10 分钟音频 MOSS 端到端通过、跨块说话人编号一致；5 分钟片段 vLLM ~8~10s vs Transformers ~62s。
   - 关键坑：MOSS 参考前缀块**只用默认转写提示词、不追加任何指令**（实测模型照常输出时间戳并把参考段按序标成 S01/S02，后处理按记录的 `ref_total_ms` 丢弃；长指令"沿用编号/不要转写/跳过"反而会丢时间戳格式 → diarized 解析 400）。
 - 参考仓库代码：`参考仓库代码/ClearerVoice-Studio`、`参考仓库代码/FunASR`（本地克隆，已加入 `.gitignore`）。
@@ -116,11 +116,11 @@ AIVlogVoice/
 
 ## 6. 常用命令（实现后生效）
 
-> 依赖用 `uv` 管理；**复刻/重建环境按 `README.md`「安装」一节的完整命令与「环境坑」列表执行**（含 cu132 源、`constraints.txt`/`overrides.txt`、vLLM Windows wheel 与启动环境变量），不要只执行裸 `uv pip install -e .`。本机 `.venv` 已合并好，可直接 `.venv/Scripts/python`。运行后端前确保 ffmpeg 在 PATH。
+> 依赖用 `uv` 管理；**复刻/重建环境按 [安装指南](docs/installation.md#安装)的完整命令与[环境排障](docs/installation.md#环境排障)列表执行**（含 cu132 源、`constraints.txt`/`overrides.txt`、vLLM Windows wheel 与启动环境变量），不要只执行裸 `uv pip install -e .`。本机 `.venv` 已合并好，可直接 `.venv/Scripts/python`。运行后端前确保 ffmpeg 在 PATH。
 
 ```bash
-# 安装依赖（.venv；完整命令见 README.md「安装」）
-uv pip install -e .   # 已装好时无需重跑；重建环境用 README 的完整命令
+# 安装依赖（.venv；完整命令见 docs/installation.md）
+uv pip install -e .   # 已装好时无需重跑；重建环境用 docs/installation.md 的完整命令
 
 # 后端开发
 .venv/Scripts/python -m uvicorn backend.main:app --reload --port 28736
@@ -133,7 +133,7 @@ cd frontend && npm run build
 .venv/Scripts/python -m pytest tests/ -v
 # 无 GPU/模型联调
 AIVLOG_FAKE_MODELS=1 .venv/Scripts/python -m uvicorn backend.main:app --port 28736
-# 可选：vLLM 跑 MOSS-Transcribe-Diarize（启动命令见 README.md「启动 vLLM 服务」）
+# 可选：vLLM 跑 MOSS-Transcribe-Diarize（启动命令见 docs/installation.md 的「手动启动 vLLM」）
 ```
 
 - 配置文件只提供模板（如 `.env.example`），真实 `.env` 不入库、不读取；模型缓存路径等本机路径写入本地环境变量。
