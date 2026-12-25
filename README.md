@@ -1,6 +1,8 @@
 <h1 align="center">AIVlogVoice</h1>
 
-<p align="center"><strong>把 Vlog、访谈和播客里的多人对话，整理成按说话人分类、带校对文本的音频片段。</strong></p>
+<p align="center"><strong>本地语音转文字、说话人分离与音频自动切分工具</strong></p>
+
+<p align="center">Local speech-to-text (ASR), speaker diarization and audio segmentation for Chinese speech datasets.</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-22a06b?style=flat-square" /></a>
@@ -18,16 +20,23 @@
   <a href="https://github.com/CharlinChen/AIVlogVoice/issues">反馈问题</a>
 </p>
 
-![片段编辑器中的三段对话，橙色波形对应正在校对的第二段。画面使用模拟数据。](docs/assets/editor.png)
+AIVlogVoice 可以把一整段 Vlog、播客或访谈录音按说话人切成短音频。比如你只需要访谈嘉宾的声音，可以筛出嘉宾的片段，听一遍、校对文字，再批量导出 MP3 和对应的转写文本。音频处理在本机完成，浏览器就是编辑界面。
+
+![波形编辑器中显示相邻三段对话，可调整切分位置、说话人、转写文本和问题分类。画面使用模拟数据。](docs/assets/editor.png)
 
 ## 主要功能
 
-AIVlogVoice 在本机处理录音，在浏览器里提供一条连续的时间轴。比如一段双人访谈，你可以只听其中一位说话人的片段，遇到断句不准时再切回前后文，修好分割线后继续校验。
+- **长音频转写与视频转文字**　支持 WAV、MP3、M4A、FLAC 和 MP4 等格式。可选 FunASR（VAD + ASR）或 MOSS-Transcribe-Diarize，生成带时间戳的逐段文本。
+- **说话人分离与声纹聚类**　标记每段对话的发言人，可用 CAM++ 对说话人重新聚类，试听后选择是否接受建议。多人同时说话时，重叠的人声仍在同一音轨中。
+- **音频切片与波形编辑**　沿时间轴对比原音和处理后的音频，拖动分割线修正断句，双击拆分，按 Delete 合并相邻片段。
+- **音频降噪与人声增强**　通过 ClearerVoice 进行语音增强（Speech Enhancement）和音频超分辨率（Audio Super-Resolution），支持响度归一化。只想改善音质时，可跳过 ASR 并保留校对后的文本。
+- **语音数据标注与人工校验**　按说话人、时长和问题分类筛选，用数字键 `1`–`6` 标记通过、识别错误、音质差、截断、多说话人或不导出，自动播放下一段。
 
-- **转写与说话人分离**　选择 FunASR 或 MOSS，自动生成带时间戳、说话人和文本的片段。
-- **波形编辑**　对比原音和处理后的音频，拖动分割线调整边界，双击波形拆分，选中分割线按 Delete 合并，逐行校对文本。
-- **音频增强**　按需降噪、增强人声、提高采样率或统一响度。已有校对文本时，可跳过 ASR。
-- **连续校验**　按说话人、时长和问题分类筛选，用数字键 `1`–`6` 标记当前片段，自动播放下一段。
+## 语音数据集制作
+
+整理 **TTS 语音合成或声音克隆（Voice Cloning）素材**时，可以先按目标说话人和时长筛选，再排除噪声、截断和多人对话，得到单人音频与文本配对。项目负责素材预处理与校验，不训练模型或生成克隆语音。
+
+制作 **ASR 语料**时，可以逐段修正识别结果，导出[音频和文本](#导出示例)。如果还需要静音区间、说话人标签和毫秒级起止时间，可另外导出完整时间轴 JSON。
 
 ## 快速开始
 
