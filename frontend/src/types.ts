@@ -5,7 +5,20 @@ export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted
 export type OperationStatus = 'queued' | 'running' | 'done' | 'failed'
 export type TimelineKind = 'speaker_recluster' | 'segment_optimize' | 'speaker_postprocess'
 
+export const reviewLabels = {
+  pending: '未校验',
+  needs_review: '待重校验',
+  passed: '通过',
+  asr_error: 'ASR错误',
+  poor_quality: '音频质量差',
+  truncated: '音频截断',
+  multiple_speakers: '多说话人',
+  excluded: '不导出',
+} as const
+export type Review = keyof typeof reviewLabels
+
 export interface Segment {
+  review?: Review
   segment_id: string
   start_ms: number
   end_ms: number
@@ -103,7 +116,8 @@ export interface SegmentEnhancement {
   peak_dbfs: number
 }
 
-export interface SegmentReprocessOptions extends TaskOptions {
+export interface SegmentReprocessOptions extends Omit<TaskOptions, 'asr_engine'> {
+  asr_engine?: AsrEngine | 'skip'
   enhancement?: SegmentEnhancement
 }
 

@@ -42,6 +42,13 @@ export function exportTask(taskId: string): Promise<ExportMeta> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/export`, { method: 'POST' })
 }
 
+export function exportReview(taskId: string, speaker: string, ids: string[]): Promise<ExportMeta> {
+  return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/export-review`, {
+    method: 'POST',
+    body: JSON.stringify({ speaker, segment_ids: ids }),
+  })
+}
+
 export function getPublicConfig(): Promise<PublicConfig> {
   return apiFetch('/api/config')
 }
@@ -100,10 +107,19 @@ export function getSegment(taskId: string, segmentId: string): Promise<Segment> 
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}`)
 }
 
-export function patchSegment(taskId: string, segmentId: string, body: { text?: string; speaker_id?: string | null }): Promise<Segment> {
+export function patchSegment(taskId: string, segmentId: string, body: { review?: Segment['review']; text?: string; speaker_id?: string | null }): Promise<Segment> {
   return apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}`, {
     method: 'PATCH',
     body: JSON.stringify(body),
+  })
+}
+
+export type TimelineBlock = Pick<Segment, 'start_ms' | 'end_ms' | 'speaker_id' | 'text' | 'review'>
+
+export function repartition(taskId: string, segmentId: string, before: Segment[], blocks: TimelineBlock[]) {
+  return apiFetch<{ segments: Segment[] }>(`/api/tasks/${encodeURIComponent(taskId)}/segments/${encodeURIComponent(segmentId)}/repartition`, {
+    method: 'POST',
+    body: JSON.stringify({ before, blocks }),
   })
 }
 

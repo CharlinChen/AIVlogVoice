@@ -15,7 +15,7 @@ from typing import Any
 TASK_ID_RE = re.compile(r"^[0-9A-Za-z_\-]+$")
 SEGMENT_ID_RE = re.compile(r"^[0-9A-Za-z_\-]+$")
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
-EXPORT_FILE_RE = re.compile(r"^export_[0-9]{8}_[0-9]{6}\.json$")
+EXPORT_FILE_RE = re.compile(r"^(?:export_[0-9]{8}_[0-9]{6}\.json|review_[0-9a-f]{32}\.zip)$")
 OP_ID_RE = re.compile(r"^op_[0-9A-Za-z_\-]+$")
 MAX_EVENTS = 100
 # Multiple Workspace instances can poll the same operation while the worker

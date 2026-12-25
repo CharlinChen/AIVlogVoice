@@ -11,7 +11,9 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'upload', component: UploadView },
     { path: '/tasks/:taskId', name: 'workspace', component: WorkspaceView },
+    { path: '/tasks/:taskId/review', name: 'review', component: WorkspaceView },
     { path: '/tasks/:taskId/segments/:segmentId', name: 'segment-edit', component: SegmentEditView },
+    { path: '/tasks/:taskId/segments/:segmentId/timeline', redirect: { name: 'segment-edit' } },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

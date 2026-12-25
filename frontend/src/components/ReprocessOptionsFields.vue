@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { useId } from 'vue'
+import { computed, useId } from 'vue'
 import type { PublicConfig, SegmentReprocessOptions } from '../types'
 
-defineProps<{ config: PublicConfig | null; disabled: boolean; postOnly?: boolean }>()
+defineProps<{ config: PublicConfig | null; disabled: boolean; postOnly?: boolean; allowSkip?: boolean }>()
 const model = defineModel<SegmentReprocessOptions>({ required: true })
+const skip = computed(() => model.value.asr_engine === 'skip')
 const id = useId()
 const effects = [
   { key: 'enhance', name: '降噪 + 人声增强' },
@@ -13,7 +14,16 @@ const effects = [
 </script>
 
 <template>
-  <fieldset v-if="!postOnly" :disabled="disabled">
+  <div v-if="!postOnly" class="row wrap">
+    <label :for="`${id}-asr-engine`">ASR 方案</label>
+    <select :id="`${id}-asr-engine`" v-model="model.asr_engine" :disabled="disabled">
+      <option value="funasr">VAD+ASR（FunASR）</option>
+      <option value="moss" :disabled="config?.moss?.available === false">MOSS（MOSS-Transcribe-Diarize）</option>
+      <option v-if="allowSkip" value="skip">跳过（仅后处理）</option>
+    </select>
+    <span v-if="!skip && config?.moss?.available === false" class="muted small">{{ config.moss.unavailable_reason }}</span>
+  </div>
+  <fieldset v-if="!postOnly && !skip" :disabled="disabled">
     <legend>预处理（识别前）</legend>
     <div class="row wrap">
       <label v-for="{ key, name } in effects" :key="key">
@@ -24,13 +34,13 @@ const effects = [
   <fieldset :disabled="disabled">
     <legend>后处理（生成音频）</legend>
     <div class="row wrap">
-      <label v-for="{ key, name } in effects" :key="key" :title="model[`pre_${key}`] ? '已在预处理完成' : undefined">
-        <input type="checkbox" :checked="model[`pre_${key}`] || model[`post_${key}`]" :disabled="model[`pre_${key}`]"
+      <label v-for="{ key, name } in effects" :key="key" :title="!skip && model[`pre_${key}`] ? '已在预处理完成' : undefined">
+        <input type="checkbox" :checked="(!skip && model[`pre_${key}`]) || model[`post_${key}`]" :disabled="!skip && model[`pre_${key}`]"
                @change="model[`post_${key}`] = ($event.target as HTMLInputElement).checked" /> {{ name }}
       </label>
     </div>
   </fieldset>
-  <details v-if="model.enhancement && config?.segment_enhancement && (model.pre_enhance || model.post_enhance)"
+  <details v-if="model.enhancement && config?.segment_enhancement && ((!skip && model.pre_enhance) || model.post_enhance)"
            class="enhancement-details" open>
     <summary>降噪设置</summary>
     <fieldset :disabled="disabled" aria-label="降噪设置">
@@ -67,14 +77,6 @@ const effects = [
       <p class="muted small enhancement-hint">最大增益为 0 时跳过降噪前放大。</p>
     </fieldset>
   </details>
-  <div v-if="!postOnly" class="row wrap">
-    <label :for="`${id}-asr-engine`">ASR 方案</label>
-    <select :id="`${id}-asr-engine`" v-model="model.asr_engine" :disabled="disabled">
-      <option value="funasr">VAD+ASR（FunASR）</option>
-      <option value="moss" :disabled="config?.moss?.available === false">MOSS（MOSS-Transcribe-Diarize）</option>
-    </select>
-    <span v-if="config?.moss?.available === false" class="muted small">{{ config.moss.unavailable_reason }}</span>
-  </div>
 </template>
 
 <style scoped>

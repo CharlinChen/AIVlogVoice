@@ -325,3 +325,38 @@ def test_upload_persists_selected_enhancement_model(client, sample_wav, monkeypa
         assert client.get(f"/api/tasks/{tid}").json()["options"]["enhance_model"] == expected_model
         assert result["pipeline_config"]["enhance"]["model"] == expected_model
         assert calls and set(calls) == {expected_model}
+
+
+def test_skip_asr_runs_only_postprocessing(client, sample_wav, monkeypatch):
+    from backend.processor import worker
+
+    tid, _, result = upload(client, sample_wav, {})
+    seg = next(s for s in result["segments"] if s["speaker_id"])
+    url = f"/api/tasks/{tid}/segments/{seg['segment_id']}"
+    saved = client.patch(url, json={"text": "手动校对", "review": "needs_review"}).raise_for_status().json()
+    events = []
+    normalize = loudness.normalize_segment_wav
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected recognition or unselected effect")
+
+    def track(*args, **kwargs):
+        events.append("normalize")
+        return normalize(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "reprocess_segment_clip", forbidden)
+    monkeypatch.setattr(enhance, "enhance_file", forbidden)
+    monkeypatch.setattr(super_resolution, "superresolve_file", forbidden)
+    monkeypatch.setattr(loudness, "normalize_segment_wav", track)
+    options = dict(asr_engine="skip", pre_enhance=True, pre_sr=True, pre_loudness=True,
+                   post_enhance=False, post_sr=False, post_loudness=True)
+    r = client.post(url + "/reprocess", json={"options": options}).raise_for_status()
+    op = wait_for_operation(client, r.json()["op_id"])
+    assert op["status"] == "done", op
+    assert events == ["normalize"]
+    after = client.get(url).json()
+    assert after["file_rev"] != saved["file_rev"]
+    for field in ("text", "kind", "confidence", "review", "speaker_id", "start_ms", "end_ms"):
+        assert after[field] == saved[field]
+    assert after["reprocess_options"]["asr_engine"] == "skip"
+    assert not any(after["reprocess_options"]["pre_" + fx] for fx in ("enhance", "sr", "loudness"))

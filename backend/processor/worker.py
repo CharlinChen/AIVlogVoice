@@ -21,6 +21,7 @@ from backend.pipeline.models import ModelCache
 from backend.pipeline.options import apply_task_enhance_model, prepared_source, remaining_steps, resolve_task_options
 from backend.pipeline.reprocess import (
     apply_boundary_change,
+    postprocess_segment_audio,
     reprocess_segment_clip,
     validate_tail_extension,
 )
@@ -167,8 +168,8 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
     mgr = get_vllm_manager(cfg)
     if engine == "moss":
         mgr.mark_busy("reprocess")
-    else:
-        # free GPU memory held by a resident vLLM server before FunASR work
+    elif engine != "skip" or override["post_enhance"] or override["post_sr"]:
+        # Free GPU memory before FunASR or voice enhancement work.
         mgr.stop()
     try:
         # ---- 2. heavy work outside the task lock ------------------------
@@ -182,38 +183,46 @@ def run_segment_reprocess_job(job: Job, ctx: WorkerContext) -> None:
             try:
                 if extension:
                     validate_tail_extension(result, segment, start_ms, end_ms, extension)
-                clip = reprocess_segment_clip(
-                    ws,
-                    cfg,
-                    profile,
-                    ctx.models,
-                    source_rel=source_rel,
-                    start_ms=start_ms,
-                    end_ms=end_ms,
-                    audio_duration_ms=audio_duration_ms,
-                    enhance=steps is None and bool(options["enhance"])
-                    and (bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip())),
-                    asr_engine=engine,
-                    processing=override,
-                    progress_cb=on_progress,
-                    temp_root=temp_root,
-                )
-                update_op(stage="encode", progress=88.0)
                 mp3_tmp = temp_root / "out.mp3"
-                if override is not None:
-                    loud_stats = clip["loudness"]
-                    ffmpeg_utils.encode_mp3(cfg, clip["processed_wav"], mp3_tmp)
-                elif steps is not None or segment.get("speaker_id"):
-                    loud_stats = splitter.process_segment_audio(
-                        cfg, ws, ctx.models, profile, ws.resolve_existing(source_rel),
-                        segment_id=segment_id, start_ms=start_ms, end_ms=end_ms,
-                        kind=clip["kind"], speaker_id=segment.get("speaker_id"), out_path=mp3_tmp, steps=steps,
+                if engine == "skip":
+                    update_op(stage="postprocess", progress=20.0)
+                    clip = segment
+                    loud_stats = postprocess_segment_audio(
+                        cfg, profile, ctx.models, ws.resolve_existing(source_rel),
+                        segment, override, temp_root, mp3_tmp,
                     )
                 else:
-                    loud_stats = splitter.render_segment_audio(
-                        cfg, ws, ctx.models, profile, clip["processed_wav"],
-                        kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
+                    clip = reprocess_segment_clip(
+                        ws,
+                        cfg,
+                        profile,
+                        ctx.models,
+                        source_rel=source_rel,
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        audio_duration_ms=audio_duration_ms,
+                        enhance=steps is None and bool(options["enhance"])
+                        and (bool(segment.get("speaker_id")) or bool(segment.get("text", "").strip())),
+                        asr_engine=engine,
+                        processing=override,
+                        progress_cb=on_progress,
+                        temp_root=temp_root,
                     )
+                    update_op(stage="encode", progress=88.0)
+                    if override is not None:
+                        loud_stats = clip["loudness"]
+                        ffmpeg_utils.encode_mp3(cfg, clip["processed_wav"], mp3_tmp)
+                    elif steps is not None or segment.get("speaker_id"):
+                        loud_stats = splitter.process_segment_audio(
+                            cfg, ws, ctx.models, profile, ws.resolve_existing(source_rel),
+                            segment_id=segment_id, start_ms=start_ms, end_ms=end_ms,
+                            kind=clip["kind"], speaker_id=segment.get("speaker_id"), out_path=mp3_tmp, steps=steps,
+                        )
+                    else:
+                        loud_stats = splitter.render_segment_audio(
+                            cfg, ws, ctx.models, profile, clip["processed_wav"],
+                            kind=clip["kind"], segment_id=segment_id, dst_mp3=mp3_tmp,
+                        )
                 if not mp3_tmp.is_file() or mp3_tmp.stat().st_size == 0:
                     raise RuntimeError("mp3 encode produced empty file")
 
@@ -276,9 +285,10 @@ def _commit_reprocess(
         affected = [seg]
 
     now = time.time()
-    seg["text"] = clip["text"]
-    seg["confidence"] = clip["confidence"]
-    seg["kind"] = clip["kind"]
+    if not reprocess_options or reprocess_options["asr_engine"] != "skip":
+        seg["text"] = clip["text"]
+        seg["confidence"] = clip["confidence"]
+        seg["kind"] = clip["kind"]
     seg["gain_db"] = loud_stats["gain_db"]
     seg["measured_lufs"] = loud_stats["measured_lufs"]
     seg["reprocessed"] = True

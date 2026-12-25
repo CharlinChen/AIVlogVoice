@@ -50,7 +50,7 @@ def get_workspace(state: AppState, task_id: str) -> Workspace:
         raise
 
 
-def parse_reprocess_options(state: AppState, ws: Workspace, raw: Any) -> dict[str, Any]:
+def parse_reprocess_options(state: AppState, ws: Workspace, raw: Any, *, allow_skip: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise api_error(400, "invalid_option", "options must be an object")
     profile = state.cfg.profile()
@@ -62,8 +62,13 @@ def parse_reprocess_options(state: AppState, ws: Workspace, raw: Any) -> dict[st
             post_loudness=bool(state.cfg.loudness.get("enabled", True)),
         )
     requested = {**defaults, **raw}
+    skip = allow_skip and requested["asr_engine"] == "skip"
+    if skip:
+        requested.update(pre_enhance=False, pre_sr=False, pre_loudness=False)
     try:
-        options = parse_upload_options(profile, asr_engine_raw=requested["asr_engine"], processing=requested)
+        options = parse_upload_options(profile, asr_engine_raw=None if skip else requested["asr_engine"], processing=requested)
+        if skip:
+            options["asr_engine"] = "skip"
         if "enhancement" in raw:
             options["enhancement"] = parse_segment_enhance(raw["enhancement"])
     except InvalidOption as exc:

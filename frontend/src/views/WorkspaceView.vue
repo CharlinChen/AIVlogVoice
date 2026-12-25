@@ -5,6 +5,8 @@ import { exportTask, getResult, getTask } from '../api/tasks'
 import type { ResultData, TaskDetail, TimelineKind } from '../types'
 import { errorMessage } from '../api/client'
 import { formatDurationMs, stageLabel, STATUS_LABEL } from '../utils/format'
+import ReviewActions from '../components/ReviewActions.vue'
+import { reviewLabels } from '../types'
 import SegmentRow from '../components/SegmentRow.vue'
 import SpeakerFilter from '../components/SpeakerFilter.vue'
 import ProgressBar from '../components/ProgressBar.vue'
@@ -25,7 +27,6 @@ const toast = ref<{ text: string; error?: boolean } | null>(null)
 const exporting = ref(false)
 let taskRequest = 0
 const filterSpeaker = ref<string | null | undefined>(undefined)
-const tailDrafts = ref<Record<string, number>>({})
 const timelineDialog = ref<InstanceType<typeof TimelineDialog> | null>(null)
 const activeOps = computed(() => (task.value?.operations || []).filter(
   (op) => op.status === 'queued' || op.status === 'running',
@@ -98,7 +99,6 @@ async function loadTask(): Promise<boolean> {
 async function loadResult() {
   try {
     result.value = await getResult(taskId.value)
-    tailDrafts.value = {}
     resultError.value = null
   } catch (err) {
     resultError.value = errorMessage(err)
@@ -115,15 +115,37 @@ async function onCancelled() {
   await loadTask().catch(() => {})
 }
 
-const filteredSegments = computed(() => {
+const reviewing = computed(() => route.name === 'review')
+function queryFilter(key: string) {
+  return computed({
+    get: () => String(route.query[key] ?? ''),
+    set: (value: string | number) => {
+      void router.replace({ query: { ...route.query, [key]: String(value) || undefined } })
+    },
+  })
+}
+const category = queryFilter('category')
+const minSeconds = queryFilter('min')
+const maxSeconds = queryFilter('max')
+const minMs = computed(() => Number(minSeconds.value) * 1000)
+const maxMs = computed(() => maxSeconds.value ? Number(maxSeconds.value) * 1000 : Infinity)
+const invalidRange = computed(() => !(minMs.value >= 0 && maxMs.value >= minMs.value))
+const scopedSegments = computed(() => {
   if (!result.value) return []
-  const segs = result.value.segments
+  const segs = result.value.segments.filter(s => {
+    const duration = s.end_ms - s.start_ms
+    return !reviewing.value || (!invalidRange.value && duration >= minMs.value && duration <= maxMs.value)
+  })
   const f = filterSpeaker.value
   if (f === undefined) return segs
   if (f === null) return segs.filter((s) => s.speaker_id === null)
   if (f === 'LOW_CONF') return segs.filter((s) => s.kind === 'low_confidence')
   return segs.filter((s) => s.speaker_id === f)
 })
+
+const filteredSegments = computed(() => scopedSegments.value.filter(
+  s => !category.value || (s.review ?? 'pending') === category.value,
+))
 
 const filterLabel = computed(() => {
   const f = filterSpeaker.value
@@ -156,26 +178,11 @@ function onSelectSpeaker(speakerId: string | null) {
   speakerFilter.value = speakerId
 }
 
-const tailRoom = computed(() => {
-  const room: Record<string, number> = {}
-  const segments = result.value?.segments || []
-  for (let index = 0; index + 1 < segments.length; index++) {
-    const segment = segments[index]
-    const next = segments[index + 1]
-    if (segment.speaker_id && !next.speaker_id && next.kind === 'non_speech'
-      && !next.text?.trim() && next.start_ms === segment.end_ms) {
-      room[segment.segment_id] = next.end_ms - next.start_ms
-    }
-  }
-  return room
-})
-
-function onEdit(segmentId: string, startMs: number, endMs: number) {
+function onEdit(segmentId: string) {
   pause()
-  const extension = tailDrafts.value[segmentId]
   void router.push({
-    path: `/tasks/${taskId.value}/segments/${segmentId}`,
-    query: extension ? { extend: extension, start: startMs, end: endMs } : {},
+    name: 'segment-edit', params: { taskId: taskId.value, segmentId },
+    query: { ...route.query, fromReview: reviewing.value ? '1' : undefined },
   })
 }
 
@@ -221,7 +228,9 @@ onBeforeUnmount(() => {
   <div class="page">
     <header class="ws-header">
       <div class="row">
-        <button @click="router.push('/')">← 返回</button>
+        <button v-if="reviewing" @click="pause(); router.push({ name: 'workspace', query: { speaker: route.query.speaker } })">← 返回片段列表</button>
+        <strong v-if="reviewing">导出校验</strong>
+        <button v-else @click="router.push('/')">← 返回</button>
         <template v-if="task">
           <h1 class="title">{{ task.filename }}</h1>
           <span class="muted">{{ formatDurationMs(task.duration_ms) }}</span>
@@ -230,18 +239,34 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="task && task.status === 'done'" class="row toolbar">
         <SpeakerFilter v-if="result" v-model="speakerFilter" :speakers="result.speakers" />
-        <button class="primary" :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
-        <button :disabled="timelineDisabled('speaker_recluster')" @click="timelineDialog?.open('speaker_recluster')">
-          说话人重聚类
-        </button>
-        <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
-          分段优化
-        </button>
-        <button :disabled="timelineDisabled('speaker_postprocess') || !result?.speakers.some(s => s.segment_count > 0)"
-                @click="timelineDialog?.open('speaker_postprocess', speakerFilter)">
-          重新后处理
-        </button>
+        <select v-model="category" aria-label="问题分类">
+          <option value="">全部问题分类</option>
+          <option v-for="(label, key) in reviewLabels" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <template v-if="reviewing">
+          <label>最短 <input v-model="minSeconds" type="number" min="0" step="any" placeholder="0" /> 秒</label>
+          <label>最长 <input v-model="maxSeconds" type="number" min="0" step="any" placeholder="不限" /> 秒</label>
+          <span v-if="invalidRange" class="error-banner">请输入有效的时长范围</span>
+        </template>
+        <template v-else>
+          <button class="primary" :disabled="!result || hasActiveOps"
+                  @click="pause(); router.push({ name: 'review', query: route.query })">导出校验</button>
+          <button :disabled="exporting" @click="onExport">{{ exporting ? '导出中…' : '导出 JSON' }}</button>
+          <button :disabled="timelineDisabled('speaker_recluster')" @click="timelineDialog?.open('speaker_recluster')">
+            说话人重聚类
+          </button>
+          <button :disabled="timelineDisabled('segment_optimize')" @click="timelineDialog?.open('segment_optimize')">
+            分段优化
+          </button>
+          <button :disabled="timelineDisabled('speaker_postprocess') || !result?.speakers.some(s => s.segment_count > 0)"
+                  @click="timelineDialog?.open('speaker_postprocess', speakerFilter)">
+            重新后处理
+          </button>
+        </template>
       </div>
+      <ReviewActions v-if="reviewing && result" :task-id="taskId" :segments="filteredSegments"
+                     :scope="scopedSegments" :speakers="result.speakers" :busy="hasActiveOps"
+                     @start="pause" @done="showToast" />
     </header>
 
     <div v-if="loadError" class="card error-banner">
@@ -276,7 +301,7 @@ onBeforeUnmount(() => {
         <div v-else-if="!result" class="muted">加载片段列表中…</div>
         <template v-else>
           <div class="list-meta muted">
-            <span v-if="filterLabel">筛选：{{ filterLabel }} · 当前显示 {{ filteredSegments.length }} / 总 {{ result.segments.length }} 条</span>
+            <span v-if="filterLabel || reviewing || category">{{ filterLabel }}  当前显示 {{ filteredSegments.length }} / 总 {{ result.segments.length }} 条</span>
             <span v-else>共 {{ result.segments.length }} 条片段（按时间顺序连续覆盖 0 ~ {{ formatDurationMs(result.audio_duration_ms) }}）</span>
           </div>
           <div v-if="playError" class="play-error">⚠ {{ playError }}</div>
@@ -288,11 +313,8 @@ onBeforeUnmount(() => {
               :segment="seg"
               :speakers="result.speakers"
               :playing="playingSegmentId === seg.segment_id"
-              :tail-draft="tailDrafts[seg.segment_id]"
-              :can-extend="!hasActiveOps && (tailRoom[seg.segment_id] || 0) >= (tailDrafts[seg.segment_id] || 0) + 100"
-              @extend="tailDrafts[seg.segment_id] = (tailDrafts[seg.segment_id] || 0) + 100"
               @select-speaker="onSelectSpeaker"
-              @edit="onEdit(seg.segment_id, seg.start_ms, seg.end_ms)"
+              @edit="onEdit(seg.segment_id)"
             />
             <div v-if="!filteredSegments.length" class="muted empty">该筛选条件下没有片段</div>
           </div>
@@ -308,6 +330,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.toolbar input { width: 90px; }
 .ws-header {
   display: flex;
   flex-direction: column;

@@ -21,7 +21,7 @@ from backend.api.deps import (
 )
 from backend.pipeline.options import DEFAULT_ENHANCE_MODEL, ENHANCE_MODEL_SAMPLE_RATES, InvalidOption, parse_upload_options
 from backend.pipeline.reprocess import segment_enhance_defaults
-from backend.services.export import export_task
+from backend.services.export import export_review, export_task
 from backend.services.vllm_server import moss_available
 from backend.services.workspace import (
     Workspace,
@@ -325,6 +325,26 @@ def create_export(request: Request, task_id: str) -> dict[str, Any]:
     return meta
 
 
+@router.post("/tasks/{task_id}/export-review", status_code=201)
+def create_review_export(request: Request, task_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    state = get_state(request)
+    validate_task_id_or_400(task_id)
+    ws = get_workspace(state, task_id)
+    speaker, ids = body.get("speaker"), body.get("segment_ids")
+    if not isinstance(speaker, str) or not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise api_error(400, "invalid_export", "请填写说话人并选择片段")
+    with state.manager.lock_for(task_id):
+        result = ws.read_result()
+        if not isinstance(result, dict):
+            raise api_error(404, "result_not_ready", "result is not ready yet")
+        try:
+            return export_review(ws, result, speaker, ids)
+        except WorkspaceError as exc:
+            raise api_error(exc.status_code, exc.code, exc.message) from exc
+        except ValueError as exc:
+            raise api_error(400, "invalid_export", str(exc)) from exc
+
+
 @router.get("/tasks/{task_id}/exports/{filename}")
 def download_export(request: Request, task_id: str, filename: str):
     state = get_state(request)
@@ -334,7 +354,8 @@ def download_export(request: Request, task_id: str, filename: str):
     path = ws.exports_dir / filename
     if not path.is_file():
         raise api_error(404, "not_found", "export file not found")
-    return FileResponse(path, media_type="application/json", filename=filename)
+    media = "application/zip" if path.suffix == ".zip" else "application/json"
+    return FileResponse(path, media_type=media, filename=filename)
 
 
 @router.get("/config")

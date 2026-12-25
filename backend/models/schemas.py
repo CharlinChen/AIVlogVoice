@@ -5,6 +5,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+Review = Literal["pending", "needs_review", "passed", "asr_error", "poor_quality", "truncated", "multiple_speakers", "excluded"]
 SegmentKind = Literal["speech", "low_confidence", "non_speech"]
 TaskStatus = Literal["queued", "running", "done", "failed", "interrupted", "cancelled"]
 OperationStatus = Literal["queued", "running", "done", "failed"]
@@ -17,6 +18,7 @@ class Segment(BaseModel):
     end_ms: int
     speaker_id: Optional[str] = None
     text: str = ""
+    review: Review = "pending"
     kind: SegmentKind = "speech"
     confidence: Optional[float] = None
     gain_db: float = 0.0

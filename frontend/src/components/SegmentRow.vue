@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { reviewLabels } from '../types'
 import type { Segment, Speaker } from '../types'
 import AudioPlayerButton from './AudioPlayerButton.vue'
 import SpeakerTag from './SpeakerTag.vue'
@@ -10,14 +11,11 @@ const props = defineProps<{
   segment: Segment
   speakers: Speaker[]
   playing: boolean
-  tailDraft?: number
-  canExtend?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'select-speaker', speakerId: string | null): void
   (e: 'edit', segmentId: string): void
-  (e: 'extend'): void
 }>()
 
 const expanded = ref(false)
@@ -54,7 +52,6 @@ function rowClass() {
     <div class="col-time" :title="`${segment.start_ms}ms – ${segment.end_ms}ms（时长 ${segment.end_ms - segment.start_ms}ms）`">
       <span class="time-point">{{ formatTimeMs(segment.start_ms) }}</span>
       <span class="time-range muted">{{ formatRange(segment.start_ms, segment.end_ms) }}</span>
-      <span v-if="tailDraft" class="time-range muted">待保存至 {{ formatTimeMs(segment.end_ms + tailDraft) }}</span>
     </div>
     <div class="col-speaker">
       <SpeakerTag
@@ -72,8 +69,9 @@ function rowClass() {
       <span v-if="segment.reprocessed" class="flag" title="已从原始片段重新处理">已重处理</span>
     </div>
     <div class="col-actions">
+      <span v-if="segment.review && segment.review !== 'pending'" class="badge"
+            :style="{ color: segment.review === 'passed' ? '#047857' : '#92400e' }">{{ reviewLabels[segment.review] }}</span>
       <span class="seg-id muted">{{ segment.segment_id }}</span>
-      <button v-if="canExtend" class="edit-btn" @click.stop="emit('extend')">尾部 +100 ms</button>
       <button class="edit-btn" @click.stop="emit('edit', segment.segment_id)">编辑</button>
     </div>
   </div>

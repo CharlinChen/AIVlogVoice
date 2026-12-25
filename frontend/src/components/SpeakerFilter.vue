@@ -10,7 +10,7 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: 'update:modelValue', value: string | null | undefined): void }>()
 
 const value = computed({
-  get: () => props.modelValue ?? 'ALL',
+  get: () => props.modelValue === null ? 'UNKNOWN' : props.modelValue ?? 'ALL',
   set: (v: string) => {
     if (v === 'ALL') emit('update:modelValue', undefined)
     else if (v === 'UNKNOWN') emit('update:modelValue', null)

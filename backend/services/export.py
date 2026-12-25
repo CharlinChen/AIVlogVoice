@@ -1,7 +1,10 @@
 """Exports JSON snapshot per docs/design/04 §3."""
 from __future__ import annotations
 
+import re
 import time
+import uuid
+import zipfile
 from datetime import datetime
 from typing import Any
 
@@ -60,4 +63,47 @@ def export_task(ws: Workspace, result: dict[str, Any]) -> dict[str, Any]:
         "download_url": f"/api/tasks/{ws.task_id}/exports/{filename}",
         "segment_count": len(payload["segments"]),
         "exported_at": payload["exported_at"],
+    }
+
+
+def _timestamp(ms: int) -> str:
+    hours, rest = divmod(ms // 1000, 3600)
+    return f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
+
+
+def export_review(ws: Workspace, result: dict[str, Any], speaker: str, ids: list[str]) -> dict[str, Any]:
+    speaker = speaker.strip()
+    if not speaker or len(speaker) > 80 or re.search(r'[\\/:*?"<>|\x00-\x1f]', speaker):
+        raise ValueError("请输入有效的文件名前缀，不能包含路径或特殊符号")
+    selected = set(ids)
+    segments = sorted(
+        (s for s in result["segments"] if s["segment_id"] in selected and s.get("review") == "passed"),
+        key=lambda s: s["start_ms"],
+    )
+    if not segments or len(segments) != len(selected):
+        raise ValueError("请选择已通过的片段，分类有变动时请刷新页面")
+    ws.exports_dir.mkdir(parents=True, exist_ok=True)
+    path = ws.exports_dir / f"review_{uuid.uuid4().hex}.zip"
+    tmp = path.with_suffix(".tmp")
+    try:
+        lines = []
+        with zipfile.ZipFile(tmp, "x") as archive:
+            for index, seg in enumerate(segments, 1):
+                name = f"{speaker}_{index:03d}.mp3"
+                source = ws.resolve_existing(seg["audio_file"])
+                if not source.is_file() or source.suffix.lower() != ".mp3":
+                    raise ValueError(f"片段 {seg['segment_id']} 缺少 MP3 文件")
+                archive.write(source, name)
+                text = re.sub(r"[\r\n\t]+", " ", seg.get("text") or "")
+                bounds = f"{_timestamp(seg['start_ms'])} - {_timestamp(seg['end_ms'])}"
+                lines.append(f"{bounds}\t{text}\t{name}\n")
+            archive.writestr("transcript.txt", "".join(lines))
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {
+        "filename": path.name,
+        "download_url": f"/api/tasks/{ws.task_id}/exports/{path.name}",
+        "segment_count": len(segments),
+        "exported_at": _iso_local(time.time()),
     }

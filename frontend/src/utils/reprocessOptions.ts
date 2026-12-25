@@ -20,6 +20,9 @@ export function reprocessFormOptions(config: PublicConfig, options?: SegmentRepr
 
 export function reprocessPayload(options: SegmentReprocessOptions): SegmentReprocessOptions {
   const { enhancement, ...steps } = options
+  if (steps.asr_engine === 'skip') {
+    steps.pre_enhance = steps.pre_sr = steps.pre_loudness = false
+  }
   return {
     ...steps,
     post_enhance: steps.pre_enhance || steps.post_enhance,

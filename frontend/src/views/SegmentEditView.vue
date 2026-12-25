@@ -1,419 +1,454 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { getOperation, getPublicConfig, getSegment, getTask, listSpeakers, patchSegment, reprocessSegment } from '../api/tasks'
-import type {
-  Operation, PublicConfig, Segment, SegmentReprocessOptions, Speaker, TaskDetail,
-} from '../types'
-import { ApiError, errorMessage } from '../api/client'
-import { formatDurationMs, SPEAKER_ID_RE, speakerDisplay, STATUS_LABEL } from '../utils/format'
-import { useAudioPlayer } from '../composables/useAudioPlayer'
-import ProgressBar from '../components/ProgressBar.vue'
-import ReprocessOptionsFields from '../components/ReprocessOptionsFields.vue'
+import { computed, nextTick, reactive, onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { getTask, getPublicConfig, getOperation, getSegment, reprocessSegment, getResult, repartition, type TimelineBlock } from '../api/tasks'
+import { errorMessage } from '../api/client'
+import { reviewLabels, type Segment, type Speaker, type PublicConfig, type Operation, type SegmentReprocessOptions } from '../types'
+import { SPEAKER_ID_RE, speakerDisplay } from '../utils/format'
 import { reprocessFormOptions, reprocessPayload } from '../utils/reprocessOptions'
+import ReprocessOptionsFields from '../components/ReprocessOptionsFields.vue'
+import ProgressBar from '../components/ProgressBar.vue'
+import AudioRangePicker from '../components/AudioRangePicker.vue'
 
 const route = useRoute()
 const router = useRouter()
-const taskId = computed(() => String(route.params.taskId || ''))
-const segmentId = computed(() => String(route.params.segmentId || ''))
-
-const task = ref<TaskDetail | null>(null)
-const segment = ref<Segment | null>(null)
+const taskId = String(route.params.taskId)
+const segmentId = ref(String(route.params.segmentId))
+const { fromReview, ...query } = route.query
+const back = { name: fromReview ? 'review' : 'workspace', params: { taskId }, query }
+const before = ref<Segment[]>([])
 const speakers = ref<Speaker[]>([])
+type Draft = TimelineBlock & { uid: number; custom?: string }
+let uid = 0
+const blocks = ref<Draft[]>([])
+const settings = reactive(new Map<number, SegmentReprocessOptions>())
 const config = ref<PublicConfig | null>(null)
-const loadError = ref<string | null>(null)
-const toast = ref<{ text: string; error?: boolean } | null>(null)
-
-const maxSegmentMs = computed(() => Number(config.value?.reprocess?.max_segment_ms ?? 60000))
-const maxExpandMs = computed(() => Number(config.value?.reprocess?.max_expand_ms ?? 5000))
-
-const text = ref('')
-const speakerChoice = ref<string>('__NONE__')
-const customSpeaker = ref('')
-
-const startMs = ref<number>(0)
-const endMs = ref<number>(0)
-const tailExtension = ref(0)
-const processing = ref<SegmentReprocessOptions>({})
-
+const focused = ref(false)
 const saving = ref(false)
-const op = ref<Operation | null>(null)
 const reprocessing = ref(false)
-const opError = ref<string | null>(null)
-let pollTimer: number | null = null
-
-const { playingSegmentId, playError, play, pause, currentTime } = useAudioPlayer()
-
-const processedAudioUrl = computed(() => {
-  if (!segment.value) return ''
-  return `/api/tasks/${taskId.value}/segments/${segment.value.segment_id}/audio?v=${segment.value.file_rev}`
-})
-const originalAudioUrl = computed(() => {
-  if (!segment.value) return ''
-  const { segment_id, start_ms, end_ms } = segment.value
-  return `/api/tasks/${taskId.value}/segments/${segment_id}/original-audio?v=${start_ms}-${end_ms}`
-})
-const originalPlaybackId = computed(() => `original:${taskId.value}:${segmentId.value}`)
-const playingOriginal = computed(() => playingSegmentId.value === originalPlaybackId.value)
-const playingProcessed = computed(() => playingSegmentId.value === segment.value?.segment_id)
-
-const totalDuration = computed(() => task.value?.duration_ms || 0)
-const dirty = computed(() => {
-  if (!segment.value) return false
-  return text.value !== (segment.value.text || '') || speakerChoice.value !== currentSpeakerValue()
-})
-
+const op = ref<Operation | null>(null)
+const notice = ref('')
+let pollTimer: number | undefined
+let disposed = false
+const selected = ref(0)
+const divider = ref(-1)
 const busy = computed(() => saving.value || reprocessing.value)
-
-function currentSpeakerValue(): string {
-  if (!segment.value) return '__NONE__'
-  return segment.value.speaker_id === null ? '__NONE__' : segment.value.speaker_id
+const ready = ref(false)
+const error = ref('')
+const wave = ref<InstanceType<typeof AudioRangePicker>>()
+const url = computed(() => `/api/tasks/${taskId}/segments/${segmentId.value}/original-audio?neighbors=true&v=${before.value[0].start_ms}-${before.value.at(-1)!.end_ms}`)
+const waveKey = computed(() => before.value.map(s => s.segment_id + ':' + s.file_rev).join(','))
+const current = computed(() => blocks.value[selected.value])
+const segment = computed(() => current.value && savedBlock(current.value))
+const processing = computed({
+  get: () => settings.get(current.value.uid)!,
+  set: v => { settings.set(current.value.uid, v) },
+})
+const skipAsr = computed(() => processing.value.asr_engine === 'skip')
+const initial = ref<Draft[]>([])
+const undo = ref<Draft[][]>([])
+const redo = ref<Draft[][]>([])
+function savedBlock(b: TimelineBlock) {
+  return before.value.find(s => s.start_ms === b.start_ms && s.end_ms === b.end_ms)
 }
-
-function showToast(msg: string, error = false) {
-  toast.value = { text: msg, error }
-  window.setTimeout(() => {
-    if (toast.value?.text === msg) toast.value = null
-  }, 3200)
+function data(b: Draft): TimelineBlock {
+  return { start_ms: b.start_ms, end_ms: b.end_ms, speaker_id: b.custom ?? b.speaker_id,
+    text: b.text, review: savedBlock(b) ? b.review : 'needs_review' }
 }
-
-function fillForm(seg: Segment, resetBounds = true) {
-  text.value = seg.text || ''
-  speakerChoice.value = seg.speaker_id === null ? '__NONE__' : seg.speaker_id
-  customSpeaker.value = ''
-  if (resetBounds) {
-    startMs.value = seg.start_ms
-    endMs.value = seg.end_ms
+const dirty = computed(() => JSON.stringify(initial.value.map(data)) !== JSON.stringify(blocks.value.map(data)))
+const changedBounds = computed(() => blocks.value.some(b => !savedBlock(b)))
+function copy(items: Draft[]) { return items.map(item => ({ ...item })) }
+function makeDraft(s: Segment, prefs?: SegmentReprocessOptions): Draft {
+  const id = ++uid
+  settings.set(id, prefs ?? reprocessFormOptions(config.value!, s.reprocess_options))
+  return { uid: id, start_ms: s.start_ms, end_ms: s.end_ms, speaker_id: s.speaker_id,
+    text: s.text || '', review: s.review ?? 'pending' }
+}
+function chooseSpeaker(b: Draft, e: Event) {
+  checkpoint()
+  const value = (e.target as HTMLSelectElement).value
+  if (value === '__NEW__') b.custom = ''
+  else {
+    delete b.custom
+    b.speaker_id = value || null
   }
 }
-
-function discardTailExtension() {
-  tailExtension.value = 0
-  endMs.value = segment.value?.end_ms ?? endMs.value
-  void router.replace({ query: {} })
+function checkpoint() {
+  notice.value = ''
+  undo.value.push(copy(blocks.value))
+  if (undo.value.length > 80) undo.value.shift()
+  redo.value = []
 }
-
-function fillProcessingForm(seg: Segment, cfg: PublicConfig) {
-  processing.value = reprocessFormOptions(cfg, seg.reprocess_options)
-}
-
-async function loadAll() {
-  try {
-    const [detail, seg, spks, cfg] = await Promise.all([
-      getTask(taskId.value),
-      getSegment(taskId.value, segmentId.value),
-      listSpeakers(taskId.value),
-      getPublicConfig(),
-    ])
-    task.value = detail
-    segment.value = seg
-    speakers.value = spks
-    config.value = cfg
-    fillForm(seg)
-    fillProcessingForm(seg, cfg)
-    loadError.value = null
-    const extension = Number(route.query.extend)
-    if (Number.isSafeInteger(extension) && extension > 0 && extension % 100 === 0) {
-      if (Number(route.query.start) === seg.start_ms && Number(route.query.end) === seg.end_ms) {
-        tailExtension.value = extension
-        endMs.value += extension
-      } else {
-        discardTailExtension()
-        showToast('片段边界已变化，请重新选择尾部扩展。', true)
-      }
-    }
-    // resume polling if an operation for this segment is active
-    const active = (detail.operations || []).find(
-      (o) => o.segment_id === segmentId.value && (o.status === 'queued' || o.status === 'running'),
-    )
-    if (active && !reprocessing.value) {
-      reprocessing.value = true
-      pollOperation(active.op_id, true)
-    }
-  } catch (err) {
-    loadError.value = errorMessage(err)
+function select(i: number, locate = true) {
+  if (busy.value) return
+  selected.value = i
+  divider.value = -1
+  if (locate) {
+    wave.value?.stop()
+    void nextTick(() => wave.value?.seek(blocks.value[i].start_ms))
   }
 }
-
-async function refreshSegment() {
-  const [seg, spks] = await Promise.all([
-    getSegment(taskId.value, segmentId.value),
-    listSpeakers(taskId.value),
-  ])
-  segment.value = seg
-  speakers.value = spks
+function restore(forward: boolean) {
+  const from = forward ? redo : undo
+  const to = forward ? undo : redo
+  const state = from.value.pop()
+  if (!state) return
+  to.value.push(copy(blocks.value))
+  blocks.value = state
+  select(Math.min(selected.value, state.length-1))
+}
+function reset() {
+  checkpoint()
+  blocks.value = copy(initial.value)
+  select(before.value.findIndex(s => s.segment_id === segmentId.value))
+}
+function edge(i: number) {
+  divider.value = i
+  selected.value = i
+  wave.value?.seek(blocks.value[i].end_ms)
+  dragging = false
+}
+let dragging = false
+function shift(i: number, point: number) {
+  const a = blocks.value[i], b = blocks.value[i+1]
+  if (!b || point <= a.start_ms || point >= b.end_ms || point === a.end_ms) return
+  if (!dragging) checkpoint()
+  dragging = true
+  a.end_ms = b.start_ms = point
+  wave.value?.seek(point)
+}
+const canSplit = computed(() => blocks.value.some(b => b.start_ms < (wave.value?.cursor ?? 0)
+  && (wave.value?.cursor ?? 0) < b.end_ms))
+function add(point: number) {
+  const i = blocks.value.findIndex(b => b.start_ms < point && point < b.end_ms)
+  if (i < 0) return
+  checkpoint()
+  const block = blocks.value[i]
+  const id = ++uid
+  settings.set(id, JSON.parse(JSON.stringify(settings.get(block.uid))))
+  blocks.value.splice(i, 1, { ...block, end_ms: point }, { ...block, start_ms: point, uid: id })
+  edge(i)
+}
+function merge() {
+  const i = divider.value
+  if (i < 0) return
+  checkpoint()
+  const a = blocks.value[i], b = blocks.value[i+1]
+  blocks.value.splice(i, 2, { ...a, end_ms: b.end_ms, text: a.text + b.text })
+  select(i)
+}
+function listen(i: number) {
+  select(i, false)
+  const b = blocks.value[i]
+  void nextTick(() => wave.value?.play(b.start_ms, b.end_ms))
+}
+function key(event: KeyboardEvent) {
+  if (!ready.value || busy.value || (event.target as HTMLElement)?.closest('textarea,input,select')) return
+  const i = divider.value
+  if (event.code === 'Space' && !(event.target as HTMLElement)?.closest('button:not([role=slider])')) wave.value?.toggle()
+  else if (event.key === 'Delete' && !focused.value && i >= 0) merge()
+  else if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey)) restore(event.shiftKey)
+  else if (!focused.value && i >= 0 && ['ArrowLeft','ArrowRight'].includes(event.key)) {
+    dragging = false
+    shift(i, blocks.value[i].end_ms + (event.key === 'ArrowLeft' ? -10 : 10))
+  } else return
+  event.preventDefault()
 }
 
-async function onSave() {
-  if (!segment.value || busy.value) return
-  let speakerId: string | null
-  if (speakerChoice.value === '__NEW__') {
-    const candidate = customSpeaker.value.trim()
-    if (!SPEAKER_ID_RE.test(candidate)) {
-      showToast('新说话人 ID 需匹配字母/数字/下划线/连字符，长度 1~32', true)
-      return
-    }
-    speakerId = candidate
-  } else if (speakerChoice.value === '__NONE__') {
-    speakerId = null
-  } else {
-    speakerId = speakerChoice.value
+function setWindow(segments: Segment[], index: number, preferences = new Map<string, SegmentReprocessOptions>()) {
+  const first = Math.max(0, index - 1)
+  segmentId.value = segments[index].segment_id
+  selected.value = index - first
+  divider.value = -1
+  before.value = segments.slice(first, index+2)
+  settings.clear()
+  initial.value = before.value.map(s => makeDraft(s, preferences.get(s.segment_id)))
+  blocks.value = copy(initial.value)
+  undo.value = []
+  redo.value = []
+}
+
+async function save() {
+  if (busy.value || !dirty.value) return false
+  wave.value?.stop()
+  error.value = notice.value = ''
+  const invalid = blocks.value.findIndex(b => b.custom !== undefined && !SPEAKER_ID_RE.test(b.custom))
+  if (invalid >= 0) {
+    select(invalid)
+    error.value = '请填写新说话人 ID，限 1–32 位字母、数字、下划线或连字符'
+    return false
   }
   saving.value = true
   try {
-    const body: { text?: string; speaker_id?: string | null } = {}
-    if (text.value !== (segment.value.text || '')) body.text = text.value
-    if (speakerId !== segment.value.speaker_id) body.speaker_id = speakerId
-    if (!("text" in body) && !("speaker_id" in body)) {
-      showToast('没有需要保存的修改')
-      return
+    const index = selected.value
+    const structural = changedBounds.value
+    const { segments } = await repartition(taskId, segmentId.value, before.value, blocks.value.map(data))
+    const active = segments[index].segment_id
+    const prefs = new Map(segments.map((s,i) => [s.segment_id, settings.get(blocks.value[i].uid)!]))
+    const anchor = structural ? active : segmentId.value
+    if (structural) {
+      await router.replace({ name: 'segment-edit', params: { taskId, segmentId: anchor }, query: route.query })
     }
-    const updated = await patchSegment(taskId.value, segmentId.value, body)
-    segment.value = updated
-    speakers.value = updated.speakers || speakers.value
-    fillForm(updated, false)
-    showToast('已保存修改')
+    const result = await getResult(taskId)
+    speakers.value = result.speakers
+    const center = result.segments.findIndex(s => s.segment_id === anchor)
+    if (center < 0) throw new Error('分块已保存，列表已发生变化，请刷新页面')
+    setWindow(result.segments, center, prefs)
+    const next = before.value.findIndex(s => s.segment_id === active)
+    if (next < 0) throw new Error('选中的片段已变化，请刷新页面')
+    selected.value = next
+    notice.value = structural ? '已保存分块，边界变化的块待重校验' : '已保存修改'
+    return true
   } catch (err) {
-    if (err instanceof ApiError && err.status === 409) showToast('该片段正在重新处理，请稍后再试', true)
-    else showToast(`保存失败：${errorMessage(err)}`, true)
+    error.value = errorMessage(err)
+    return false
   } finally {
     saving.value = false
   }
 }
 
-function validateBounds(): string | null {
-  if (!segment.value) return '片段未加载'
-  if (!Number.isInteger(startMs.value) || !Number.isInteger(endMs.value)) return '起止时间必须为整数毫秒'
-  if (startMs.value < 0 || endMs.value > totalDuration.value) return `时间范围需在 0 ~ ${totalDuration.value}ms 内`
-  if (startMs.value >= endMs.value) return '结束时间必须大于开始时间'
-  const maxLen = maxSegmentMs.value
-  if (maxLen > 0 && endMs.value - startMs.value > maxLen) return `片段长度不能超过 ${maxLen / 1000} 秒`
-  if (startMs.value < segment.value.start_ms - maxExpandMs.value
-    || endMs.value > segment.value.end_ms + maxExpandMs.value) return `片段外扩不能超过 ${maxExpandMs.value} ms`
-  return null
+const confirmDialog = ref<HTMLDialogElement>()
+function onReprocess() {
+  if (dirty.value) confirmDialog.value?.showModal()
+  else void run()
 }
-
-async function onReprocess() {
-  if (!segment.value || busy.value || !config.value?.segment_reprocess_options) return
-  const boundsErr = validateBounds()
-  if (boundsErr) {
-    opError.value = boundsErr
-    return
-  }
-  if (dirty.value && !window.confirm('有未保存的文本/说话人修改，重新处理不会保存这些修改，是否继续？')) return
-  pause()
-  opError.value = null
+async function run() {
+  confirmDialog.value?.close()
+  if (busy.value || (dirty.value && !await save())) return
+  const target = segment.value
+  if (!target) return
+  wave.value?.stop()
+  notice.value = error.value = ''
   reprocessing.value = true
+  op.value = null
   try {
-    const res = await reprocessSegment(taskId.value, segmentId.value, {
-      start_ms: startMs.value,
-      end_ms: endMs.value,
-      tail_extension_ms: tailExtension.value || undefined,
+    const res = await reprocessSegment(taskId, target.segment_id, {
       options: reprocessPayload(processing.value),
     })
-    pollOperation(res.op_id)
+    poll(res.op_id, target.segment_id)
   } catch (err) {
     reprocessing.value = false
-    if (err instanceof ApiError && err.code === 'segment_locked') opError.value = '该片段正在重新处理，请稍后再试'
-    else opError.value = `提交重处理失败：${errorMessage(err)}`
+    error.value = errorMessage(err)
   }
 }
 
-function pollOperation(opId: string, resumed = false) {
-  if (pollTimer !== null) window.clearTimeout(pollTimer)
-  const tick = async () => {
+function poll(id: string, target: string) {
+  async function tick() {
+    if (disposed) return
     try {
-      const current = await getOperation(opId)
-      op.value = current
-      if (current.status === 'done') {
-        await refreshSegment()
+      const status = await getOperation(id)
+      op.value = status
+      if (status.status === 'done') {
+        const latest = await getSegment(taskId, target)
+        const i = before.value.findIndex(b => b.segment_id === target)
+        before.value[i] = latest
+        initial.value[i] = makeDraft(latest)
+        blocks.value[i] = { ...initial.value[i] }
+        error.value = ''
+        notice.value = '第 ' + (i+1) + ' 块已处理完成'
         reprocessing.value = false
-        pollTimer = null
-        opError.value = null
-        if (tailExtension.value) discardTailExtension()
-        if (segment.value) {
-          fillForm(segment.value)
-          if (resumed && config.value) fillProcessingForm(segment.value, config.value)
-        }
-        showToast('该片段已重新处理完成')
         return
       }
-      if (current.status === 'failed') {
+      if (status.status === 'failed') {
+        error.value = status.error?.message || '重新处理失败'
         reprocessing.value = false
-        pollTimer = null
-        opError.value = current.error?.message || '重新处理失败，原片段保持不变'
         return
       }
-      pollTimer = window.setTimeout(tick, 700)
     } catch (err) {
-      opError.value = `查询处理状态失败：${errorMessage(err)}`
-      pollTimer = window.setTimeout(tick, 1500)
+      error.value = '查询处理状态失败，正在重试。' + errorMessage(err)
     }
+    if (!disposed) pollTimer = window.setTimeout(tick, 900)
   }
   void tick()
 }
-
-async function togglePlay(original: boolean) {
-  if (!segment.value) return
-  const id = original ? originalPlaybackId.value : segment.value.segment_id
-  if (playingSegmentId.value === id) {
-    pause()
-  } else {
-    const startAt = playingOriginal.value || playingProcessed.value ? currentTime() : 0
-    await play(id, original ? originalAudioUrl.value : processedAudioUrl.value, startAt)
-  }
+function warn(e: BeforeUnloadEvent) {
+  if (dirty.value) { e.preventDefault(); e.returnValue = '' }
 }
-
-function onBeforeUnload(ev: BeforeUnloadEvent) {
-  if (dirty.value) {
-    ev.preventDefault()
-    ev.returnValue = ''
-  }
-}
-
+onBeforeRouteLeave(() => !saving.value && (!dirty.value || window.confirm('放弃未保存的编辑？')))
 onMounted(async () => {
-  await loadAll()
-  window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('keydown', key)
+  window.addEventListener('beforeunload', warn)
+  try {
+    const [result, cfg, task] = await Promise.all([getResult(taskId), getPublicConfig(), getTask(taskId)])
+    config.value = cfg
+    speakers.value = result.speakers
+    const i = result.segments.findIndex(s => s.segment_id === segmentId.value)
+    if (i < 0) throw new Error('片段已变化，请返回列表重新选择')
+    setWindow(result.segments, i)
+    const active = task.operations?.find(o => (o.status === 'queued' || o.status === 'running')
+      && before.value.some(s => s.segment_id === o.segment_id))
+    if (active?.segment_id) {
+      selected.value = before.value.findIndex(s => s.segment_id === active.segment_id)
+      reprocessing.value = true
+      poll(active.op_id, active.segment_id)
+    }
+  } catch (err) { error.value = errorMessage(err) }
 })
-
 onBeforeUnmount(() => {
-  pause()
-  if (pollTimer !== null) window.clearTimeout(pollTimer)
-  window.removeEventListener('beforeunload', onBeforeUnload)
+  disposed = true
+  window.clearTimeout(pollTimer)
+  window.removeEventListener('keydown', key)
+  window.removeEventListener('beforeunload', warn)
 })
 </script>
-
 <template>
-  <div class="page narrow">
+  <div class="page edit-page">
     <header class="edit-header">
-      <button @click="router.push(`/tasks/${taskId}`)">← 返回片段列表</button>
-      <template v-if="segment">
-        <h1>片段 {{ segment.segment_id }}</h1>
-        <span class="muted">{{ formatDurationMs(segment.start_ms) }} – {{ formatDurationMs(segment.end_ms) }}</span>
-      </template>
+      <button :disabled="saving" @click="router.push(back)">← 返回片段列表</button>
+      <h1>片段编辑</h1>
+      <span class="muted">{{ segment?.segment_id ?? (current ? '新分块' : segmentId) }}</span>
+      <div v-if="current" class="row nav">
+        <button :disabled="busy || !selected" @click="select(selected-1)">上一块</button>
+        <span>{{ selected+1 }} / {{ blocks.length }}</span>
+        <button :disabled="busy || selected === blocks.length-1" @click="select(selected+1)">下一块</button>
+      </div>
     </header>
-
-    <div v-if="loadError" class="card error-banner">
-      加载失败：{{ loadError }} <button @click="loadAll()">重试</button>
-    </div>
-
-    <template v-if="segment">
-      <section class="card">
-        <div class="row wrap" role="group" aria-label="处理前后对比试听">
-          <button type="button" :class="{ primary: playingOriginal }" :aria-pressed="playingOriginal"
-                  @click="togglePlay(true)">
-            {{ playingOriginal ? '⏸ 停止原音' : '▶ 处理前 · 原音' }}
-          </button>
-          <button type="button" :class="{ primary: playingProcessed }" :aria-pressed="playingProcessed"
-                  @click="togglePlay(false)">
-            {{ playingProcessed ? '⏸ 停止处理后音频' : '▶ 处理后 · 当前音频' }}
-          </button>
-          <span v-if="playError" class="error-text">⚠ {{ playError }}</span>
-          <span v-else class="muted small">按已保存的片段边界试听，播放中切换会从同一位置继续。</span>
+    <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="!current && !error">加载片段…</p>
+    <div v-if="current" class="edit-grid">
+      <section class="card transcript-card">
+        <div class="row spread">
+          <h2>试听与分块</h2>
+          <div class="modes">
+            <button :aria-pressed="!focused" @click="focused = false">完整时间轴</button>
+            <button :aria-pressed="focused" @click="focused = true; divider = -1">聚焦当前块</button>
+          </div>
         </div>
-        <div v-if="opError" class="error-banner inline-error">{{ opError }}</div>
-
-        <form class="form" @submit.prevent="onSave">
-          <div class="form-item">
-            <label class="field" for="speaker">说话人 ID</label>
-            <div class="row wrap">
-              <select id="speaker" v-model="speakerChoice" :disabled="busy">
-                <option value="__NONE__">（无 / 无语音）</option>
-                <option v-for="spk in speakers" :key="spk.speaker_id" :value="spk.speaker_id">
-                  {{ spk.display_name }}（{{ spk.speaker_id }}）
-                </option>
-                <option value="__NEW__">＋ 新建说话人…</option>
-              </select>
-              <input
-                v-if="speakerChoice === '__NEW__'"
-                v-model="customSpeaker"
-                type="text"
-                placeholder="新说话人 ID，如 speaker_2 或 guest"
-                maxlength="32"
-                :disabled="busy"
-              />
-            </div>
+        <AudioRangePicker ref="wave" :key="waveKey" :focused="focused" :original-url="url"
+          :lo="before[0].start_ms" :hi="before[before.length-1].end_ms" :busy="busy"
+          :processed-parts="before" :blocks="blocks" :selected="selected" :divider="divider"
+          @ready="ready = $event" @edge="edge" @select="select($event, false)" @shift="shift" @add="add" />
+        <fieldset :disabled="busy">
+          <div class="row tools">
+            <template v-if="!focused">
+              <button :disabled="!ready || !canSplit" @click="add(wave!.cursor)">添加分割线</button>
+              <button class="danger" :disabled="divider < 0" @click="merge">删除分割线</button>
+            </template>
+            <button :disabled="!undo.length" @click="restore(false)">撤销</button>
+            <button :disabled="!redo.length" @click="restore(true)">重做</button>
+            <button :disabled="!dirty" @click="reset">重置修改</button>
           </div>
-
-          <div class="form-item">
-            <label class="field" for="asr-text">ASR 文本</label>
-            <textarea id="asr-text" v-model="text" rows="5" :disabled="busy" placeholder="片段 ASR 文本（可留空）" />
+          <div class="block-head muted" aria-hidden="true">
+            <span>分块</span><span>说话人</span><span>ASR 文本</span><span>问题分类</span>
           </div>
-
-          <div class="row">
-            <button type="submit" class="primary" :disabled="busy || !dirty">
-              {{ saving ? '保存中…' : '保存修改' }}
+          <div v-for="(b,i) in blocks" :key="b.uid" class="block" :class="{ chosen: selected === i }"
+               @click.self="select(i)" @focusin="selected !== i && select(i)">
+            <button class="block-label" :aria-pressed="selected === i" @click="select(i)"
+                    @dblclick="focused = true" title="双击聚焦此块">
+              <strong>第 {{ i+1 }} 块</strong>
+              <small class="muted">{{ ((b.end_ms-b.start_ms)/1000).toFixed(2) }} 秒</small>
             </button>
-            <span v-if="dirty" class="muted">有未保存的修改</span>
+            <div class="speaker-cell">
+              <select :aria-label="'第 '+(i+1)+' 块说话人'" :title="b.speaker_id || '无说话人'"
+                      :value="b.custom !== undefined ? '__NEW__' : b.speaker_id ?? ''" @change="chooseSpeaker(b,$event)">
+                <option value="">无说话人</option>
+                <option v-for="sp in speakers" :key="sp.speaker_id" :value="sp.speaker_id" :title="sp.speaker_id">{{ sp.display_name || sp.speaker_id }}</option>
+                <option value="__NEW__">＋ 新建说话人</option>
+              </select>
+              <input v-if="b.custom !== undefined" v-model.trim="b.custom" type="text" maxlength="32"
+                     placeholder="新说话人 ID" @beforeinput="checkpoint" />
+            </div>
+            <textarea v-model="b.text" :aria-label="'第 '+(i+1)+' 块 ASR 文本'" rows="1"
+                      @beforeinput="checkpoint" placeholder="填写 ASR 文本" />
+            <select v-if="savedBlock(b)" :aria-label="'第 '+(i+1)+' 块问题分类'" v-model="b.review" @change.capture="checkpoint">
+              <option v-for="(label, k) in reviewLabels" :key="k" :value="k">{{ label }}</option>
+            </select>
+            <select v-else disabled title="保存分块后可改" :aria-label="'第 '+(i+1)+' 块问题分类'"><option>待重校验</option></select>
+            <button class="listen" :disabled="!ready" @click="listen(i)">试听</button>
           </div>
-        </form>
+          <p v-if="changedBounds" class="muted small">边界变化的块将从原音切出并标为待重校验。保存不会运行 ASR，请核对拆分或合并后的文本。</p>
+          <footer class="row">
+            <button class="primary" :disabled="!dirty" @click="save">{{ saving ? '正在保存…' : '保存修改' }}</button>
+            <span v-if="dirty" class="muted">将保存所有已修改的块</span>
+          </footer>
+        </fieldset>
       </section>
 
       <section class="card reprocess-card">
-        <h2>从原始录音重新处理此片段</h2>
+        <div class="row spread">
+          <h2>音频处理与识别</h2>
+          <strong class="target">第 {{ selected+1 }} 块 · {{ ((current.end_ms-current.start_ms)/1000).toFixed(2) }} 秒</strong>
+        </div>
         <p v-if="!config?.segment_reprocess_options" class="error-text">
           当前后端版本无法应用片段处理选项。请重启 AIVlogVoice 服务后刷新此页。
         </p>
-        <p class="muted small">
-          按本页选项重新识别并生成音频。处理成功后保存片段边界、音频和文本。
+        <p v-if="skipAsr" class="muted small">仅处理选中块的原音，保留文本和说话人。</p>
+        <p v-else class="muted small">
+          仅对选中块执行处理，识别结果将替换该块文本。
         </p>
-        <div v-if="tailExtension" class="row wrap">
-          <span>尾部 +{{ tailExtension }} ms · 待重新处理后保存</span>
-          <button type="button" :disabled="busy" @click="discardTailExtension">撤销扩展</button>
-        </div>
-        <div class="bounds-row">
-          <div>
-            <label class="field" for="start-ms">开始 (ms)</label>
-            <input id="start-ms" v-model.number="startMs" type="number" min="0" :max="totalDuration" step="1" :disabled="busy || !!tailExtension" />
-          </div>
-          <div>
-            <label class="field" for="end-ms">结束 (ms)</label>
-            <input id="end-ms" v-model.number="endMs" type="number" min="0" :max="totalDuration" step="1" :disabled="busy || !!tailExtension" />
-          </div>
-          <div class="muted small bounds-hint">
-            原始音频总长 {{ totalDuration }} ms；单片段最长 {{ maxSegmentMs }} ms，微调外扩上限 ±{{ maxExpandMs }} ms
-          </div>
-        </div>
-        <ReprocessOptionsFields v-model="processing" :config="config" :disabled="busy" />
+        <ReprocessOptionsFields v-model="processing" :config="config" :disabled="busy" allow-skip />
         <div class="row">
           <button class="primary"
                   :disabled="busy || !config?.segment_reprocess_options || (processing.asr_engine === 'moss' && config?.moss?.available === false)"
                   @click="onReprocess">
-            {{ reprocessing ? '重新处理中…' : '从原始录音重新处理' }}
+            {{ reprocessing ? '重新处理中…' : skipAsr ? '仅执行后处理' : '从原始录音重新处理' }}
           </button>
           <span v-if="reprocessing && op" class="muted">
             阶段：{{ op.stage || 'queued' }}（{{ Math.round(op.progress || 0) }}%）
           </span>
         </div>
         <ProgressBar v-if="reprocessing && op" :percent="op.progress || 0" :label="`重新处理中 · ${op.stage || '排队'}`" />
-        <div v-if="op && op.status === 'failed'" class="error-text">重处理失败：{{ op.error?.message }}</div>
-        <div v-if="op && op.status === 'done' && op.result" class="muted small">
-          最近一次重处理结果：文本「{{ op.result.text || '（空）' }}」，类型 {{ op.result.kind }}，增益 {{ op.result.gain_db?.toFixed(1) }} dB
-        </div>
-      </section>
-
-      <section class="card meta-card">
-        <h2>元信息</h2>
+        <details v-if="segment" class="meta-card">
+          <summary>当前块元信息</summary>
         <div class="meta-grid">
           <div><span class="muted">类型</span> <span class="badge" :class="segment.kind">{{ segment.kind }}</span></div>
           <div><span class="muted">置信度</span> {{ segment.confidence === null ? '—' : segment.confidence.toFixed(2) }}</div>
           <div><span class="muted">响度增益</span> {{ segment.gain_db >= 0 ? '+' : '' }}{{ segment.gain_db.toFixed(1) }} dB</div>
           <div><span class="muted">响度</span> {{ segment.measured_lufs === null ? '—' : segment.measured_lufs.toFixed(1) + ' LUFS' }}</div>
           <div><span class="muted">时间范围</span> {{ segment.start_ms }} – {{ segment.end_ms }} ms</div>
-          <div><span class="muted">说话人</span> {{ speakerDisplay(segment.speaker_id, speakers) }}</div>
+          <div><span class="muted">说话人</span> {{ speakerDisplay(data(current).speaker_id, speakers) }}</div>
           <div><span class="muted">状态</span> {{ segment.edited ? '已人工修改' : '未修改' }}{{ segment.reprocessed ? ' · 已重处理' : '' }}</div>
-          <div><span class="muted">任务状态</span> {{ task ? STATUS_LABEL[task.status] || task.status : '—' }}</div>
-        </div>
+          </div>
+        </details>
+        <p v-else class="muted">新分块保存后可查看元信息。</p>
       </section>
-    </template>
-
-    <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.text }}</div>
+    </div>
+    <dialog v-if="current" ref="confirmDialog">
+      <h2>保存修改并处理第 {{ selected+1 }} 块？</h2>
+      <p>将先保存所有已修改的块，再单独处理选中块。{{ skipAsr ? '保留手动填写的文本。' : '识别结果会替换该块的文本。' }}</p>
+      <div class="row">
+        <button @click="confirmDialog?.close()">取消</button>
+        <button class="primary" @click="run">保存并继续处理</button>
+      </div>
+    </dialog>
   </div>
 </template>
 
 <style scoped>
-.narrow {
-  max-width: 820px;
+.edit-page {
+  max-width: 1920px;
+  padding-inline: clamp(12px, 2.5vw, 48px);
+}
+.edit-grid {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1.4fr) minmax(430px, 1fr);
+  gap: 18px;
+}
+.edit-grid > section {
+  min-width: 0;
+  padding: clamp(16px, 1.25vw, 24px);
+  overflow-wrap: anywhere;
+}
+.transcript-card {
+  display: flex;
+  flex-direction: column;
+}
+.transcript-card :deep(.picker) {
+  margin: 6px 0 8px;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+.transcript-card :deep(.viewport) {
+  margin-top: 14px;
+}
+.transcript-card :deep(.controls) {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-right: 8px;
+  max-width: 100%;
 }
 .edit-header {
   display: flex;
@@ -426,53 +461,98 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 20px;
 }
-section.card {
-  margin-bottom: 16px;
-}
 h2 {
   margin: 0 0 8px;
   font-size: 16px;
 }
-.form {
-  margin-top: 14px;
+.small {
+  font-size: 12px;
+}
+.reprocess-card {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
-.form-item {
-  max-width: 560px;
+.reprocess-card h2, .reprocess-card p {
+  margin: 0;
 }
-textarea {
-  width: 100%;
-  resize: vertical;
+.reprocess-card :deep(fieldset), .reprocess-card :deep(select) {
+  min-width: 0;
+  max-width: 100%;
 }
-.wrap {
+.reprocess-card :deep(.enhancement-grid) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.reprocess-card :deep(.enhancement-grid > div:first-child) {
+  grid-column: 1 / -1;
+}
+.reprocess-card > .row {
   flex-wrap: wrap;
 }
-.small {
-  font-size: 12px;
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.nav { margin-left: auto; }
+.notice { color: #047857; }
+.row { flex-wrap: wrap; }
+.modes { display: flex; gap: 2px; background: #eef2fa; padding: 3px; border-radius: 8px; }
+.modes button { background: transparent; border: none; }
+.modes button[aria-pressed=true] { background: white; color: var(--primary); box-shadow: 0 1px 3px #173e8020; }
+.tools { padding: 10px 0 16px; }
+fieldset { container-type: inline-size; }
+.block-head, .block {
+  display: grid;
+  grid-template-columns: 58px minmax(108px, 18%) minmax(0, 1fr) 116px 54px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
 }
-.bounds-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin: 10px 0 14px;
+.block-head { font-size: 13px; padding-block: 0 6px; }
+.block { border-color: var(--border); border-radius: 8px; margin-bottom: 8px; }
+.block.chosen { border-color: #f7ac58; background: #fffbf5; }
+.block-label { background: transparent; padding: 0; border: 0; text-align: left; }
+.block-label small { display: block; margin-top: 3px; }
+.block select, .block input, .block textarea { width: 100%; min-width: 0; padding: 6px 7px; }
+.block textarea { field-sizing: content; min-height: 36px; max-height: 150px; line-height: 22px; resize: vertical; }
+.speaker-cell { min-width: 0; }
+.speaker-cell input { margin-top: 5px; }
+.listen { padding-inline: 4px; }
+@container (max-width: 570px) {
+  .block-head { display: none; }
+  .block { grid-template-columns: 56px minmax(0, 1fr) 116px 48px; }
+  .block textarea { grid-row: 2; grid-column: 1 / -1; }
 }
-.bounds-row input {
-  width: 140px;
+@container (max-width: 385px) {
+  .block { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .block-label small { display: inline; margin-left: 5px; }
+  .listen { grid-area: 1 / 2; justify-self: end; padding-inline: 10px; }
+  .block textarea { grid-row: 3; }
 }
-.bounds-hint {
-  padding-bottom: 6px;
-}
-.reprocess-card {
-  border-color: #bfdbfe;
+.target { font-size: 13px; color: #9e4b0d; background: #fff4e6; border-radius: 6px; padding: 6px 10px; }
+footer { position: sticky; bottom: 0; background: var(--panel); padding: 10px 0; }
+.meta-card { border-top: 1px solid var(--border); padding-top: 14px; }
+summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
+dialog { width: min(440px, 93vw); padding: 22px; color: inherit; border: 0; border-radius: 12px; }
+dialog::backdrop { background: #0f172a66; }
+dialog .row { justify-content: flex-end; }
+@media (max-width: 650px) {
+  .nav { margin-left: 0; }
 }
 .meta-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
   font-size: 13px;
+}
+@media (max-width: 1023px) {
+  .edit-grid { grid-template-columns: minmax(0, 1fr); }
+  .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .meta-grid, .reprocess-card :deep(.enhancement-grid) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+  .edit-grid { gap: 12px; }
 }
 .error-banner {
   color: #b91c1c;

@@ -115,6 +115,17 @@ def test_original_audio_preview_matches_saved_segment_and_supports_seeking(clien
     assert partial.content == response.content[64:128]
     assert cached.stat().st_mtime_ns == mtime
 
+    for item in (result["segments"][0], result["segments"][-1]):
+        window = client.get(f"/api/tasks/{tid}/segments/{item['segment_id']}/original-audio?context=true")
+        window.raise_for_status()
+        padding = int(client.app.state.aivlog.cfg.reprocess.get("max_expand_ms", 5000))
+        start = max(0, item["start_ms"] - padding)
+        end = min(result["audio_duration_ms"], item["end_ms"] + padding)
+        assert int(window.headers["x-preview-start"]) == start
+        assert int(window.headers["x-preview-end"]) == end
+        samples, _ = sf.read(BytesIO(window.content), dtype="float32")
+        np.testing.assert_array_equal(samples, stereo[start * rate // 1000:end * rate // 1000])
+
 
 def test_patch_segment_text_and_speaker_moves_file(client, sample_wav):
     tid = _create_done_task(client, sample_wav)
@@ -349,3 +360,146 @@ def test_patch_other_segment_not_blocked_while_reprocess_running(client, sample_
     # PATCH on the locked segment returns 409
     r2 = client.patch(f"/api/tasks/{tid}/segments/{speech_a['segment_id']}", json={"text": "锁定片段"})
     assert r2.status_code == 409
+
+
+def test_review_and_export(client, sample_wav):
+    import io
+    import zipfile
+
+    base = f"/api/tasks/{_create_done_task(client, sample_wav)}"
+    segments = client.get(base + "/result").json()["segments"]
+    first, second = segments[:2]
+    url = base + "/segments/" + first["segment_id"]
+    assert client.patch(url, json={"review": "invalid"}).status_code == 400
+    for review in ("asr_error", "poor_quality", "truncated", "multiple_speakers", "excluded", "needs_review", "pending"):
+        assert client.patch(url, json={"review": review}).json()["review"] == review
+    assert client.patch(url, json={"review": "passed", "text": "测试\t文本\n换行"}).is_success
+    assert client.get(base + "/result").json()["segments"][0]["review"] == "passed"
+    payload = {"speaker": "小明", "segment_ids": [first["segment_id"], second["segment_id"]]}
+    assert client.post(base + "/export-review", json=payload).status_code == 400
+    payload["segment_ids"].pop()
+    assert client.post(base + "/export-review", json={**payload, "speaker": "../bad"}).status_code == 400
+    meta = client.post(base + "/export-review", json=payload).json()
+    with zipfile.ZipFile(io.BytesIO(client.get(meta["download_url"]).content)) as archive:
+        assert archive.namelist() == ["小明_001.mp3", "transcript.txt"]
+        assert archive.read("小明_001.mp3") == client.get(url + "/audio").content
+        end = first["end_ms"] // 1000
+        assert archive.read("transcript.txt").decode() == f"00:00:00 - 00:00:{end:02d}\t测试 文本 换行\t小明_001.mp3\n"
+
+    second_url = base + "/segments/" + second["segment_id"]
+    assert client.patch(second_url, json={"review": "passed"}).is_success
+    payload["segment_ids"].insert(0, second["segment_id"])
+    meta = client.post(base + "/export-review", json=payload).json()
+    with zipfile.ZipFile(io.BytesIO(client.get(meta["download_url"]).content)) as archive:
+        assert archive.namelist() == ["小明_001.mp3", "小明_002.mp3", "transcript.txt"]
+        assert archive.read("小明_001.mp3") == client.get(url + "/audio").content
+        assert archive.read("小明_002.mp3") == client.get(second_url + "/audio").content
+        assert archive.read("transcript.txt").decode().splitlines()[1].endswith("\t小明_002.mp3")
+
+
+def test_split_processed_segment(client, sample_wav, monkeypatch):
+    import io
+
+    import soundfile as sf
+
+    from backend.pipeline import ffmpeg_utils
+
+    base = f"/api/tasks/{_create_done_task(client, sample_wav)}"
+    before = client.get(base + "/result").json()
+    seg = next(s for s in before["segments"] if s["speaker_id"] and s["end_ms"] - s["start_ms"] > 500)
+    url = base + "/segments/" + seg["segment_id"]
+    original = client.get(url + "/audio").content
+    saved = client.patch(url, json={"review": "passed", "text": "甲乙丙丁"}).json()
+    body = {**saved, "offset_ms": 423, "text_index": 2}
+    assert client.post(url + "/split", json={**body, "offset_ms": 0}).status_code == 400
+    assert client.post(url + "/split", json={**body, "text": "stale"}).status_code == 409
+
+    encode = ffmpeg_utils.encode_mp3
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise ffmpeg_utils.FfmpegError("test failure")
+        encode(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ffmpeg_utils, "encode_mp3", fail_second)
+        assert client.post(url + "/split", json=body).status_code == 500
+        assert len(calls) == 2
+        assert client.get(url + "/audio").content == original
+        assert client.get(url).json()["review"] == "passed"
+
+    response = client.post(url + "/split", json=body)
+    assert response.is_success, response.text
+    a, b = response.json()["segments"]
+    assert a["start_ms"] == seg["start_ms"]
+    assert a["end_ms"] == b["start_ms"] == seg["start_ms"] + 423
+    assert b["end_ms"] == seg["end_ms"]
+    assert [a["text"], b["text"]] == ["甲乙", "丙丁"]
+    after = client.get(base + "/result").json()
+    i = before["segments"].index(seg)
+    assert len(after["segments"]) == len(before["segments"]) + 1
+    assert [s["segment_id"] for s in after["segments"][i:i+2]] == [a["segment_id"], b["segment_id"]]
+    for child in (a, b):
+        assert child["review"] == "needs_review"
+        assert child["speaker_id"] == seg["speaker_id"]
+        child_url = base + "/segments/" + child["segment_id"]
+        info = sf.info(io.BytesIO(client.get(child_url + "/audio").content))
+        assert abs(info.duration * 1000 - (child["end_ms"] - child["start_ms"])) < 2
+        assert client.patch(child_url, json={"review": "passed"}).is_success
+    assert client.get(url).status_code == 404
+
+
+def test_manual_repartition(client, sample_wav, monkeypatch):
+    from backend.pipeline import ffmpeg_utils
+
+    base = f"/api/tasks/{_create_done_task(client, sample_wav)}"
+    all_segments = client.get(base + "/result").json()["segments"]
+    old = all_segments[:3]
+    target = old[1]
+    url = base + "/segments/" + target["segment_id"]
+    preview = client.get(url + "/original-audio?neighbors=true").raise_for_status()
+    assert int(preview.headers["x-preview-start"]) == old[0]["start_ms"]
+    assert int(preview.headers["x-preview-end"]) == old[-1]["end_ms"]
+    cut = (target["start_ms"] + target["end_ms"]) // 2
+    blocks = [old[0], {**target, "end_ms": cut, "text": "第一段", "speaker_id": "guest", "review": "passed"},
+              {**target, "start_ms": cut, "text": "第二段", "speaker_id": "speaker_0"}, *old[2:]]
+    endpoint = url + "/repartition"
+    payload = {"before": old, "blocks": blocks}
+    bad = [{**blocks[0], "start_ms": 1}, *blocks[1:]]
+    assert client.post(endpoint, json={**payload, "blocks": bad}).status_code == 400
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise ffmpeg_utils.FfmpegError("encoding failed")
+        patch.setattr(ffmpeg_utils, "encode_mp3", fail)
+        assert client.post(endpoint, json=payload).status_code == 500
+        assert client.get(base + "/result").json()["segments"] == all_segments
+    response = client.post(endpoint, json=payload).raise_for_status()
+    revised = response.json()["segments"]
+    assert revised[1]["text"] == "第一段" and revised[1]["speaker_id"] == "guest"
+    assert revised[2]["text"] == "第二段" and revised[2]["speaker_id"] == "speaker_0"
+    assert revised[1]["review"] == revised[2]["review"] == "needs_review"
+    result = client.get(base + "/result").json()["segments"]
+    assert result[0] == old[0] and result[3:] == all_segments[2:]
+    assert client.get(base + "/segments/" + revised[1]["segment_id"] + "/audio").is_success
+    url = base + "/segments/" + revised[1]["segment_id"]
+    merged = {**revised[1], "text": "第一段第二段", "end_ms": target["end_ms"]}
+    payload = {"before": result[:3], "blocks": [result[0], merged]}
+    assert client.post(url + "/repartition", json=payload).is_success
+    result = client.get(base + "/result").json()["segments"]
+    assert result[1]["text"] == "第一段第二段" and result[1]["speaker_id"] == "guest"
+    assert result[1]["review"] == "needs_review"
+    assert client.get(base + "/segments/" + result[1]["segment_id"] + "/audio").is_success
+    url = base + "/segments/" + result[1]["segment_id"]
+    audio = client.get(url + "/audio").content
+    edited = {**result[1], "review": "passed", "text": "校对完成", "speaker_id": "guest2"}
+    payload = {"before": result[:3], "blocks": [result[0], edited, *result[2:3]]}
+    assert client.post(url + "/repartition", json=payload).is_success
+    result = client.get(base + "/result").json()["segments"]
+    assert result[1]["review"] == "passed" and result[1]["text"] == "校对完成"
+    assert result[1]["speaker_id"] == "guest2"
+    assert client.get(url + "/audio").content == audio
+    payload = {"before": result[:3], "blocks": result[:3]}
+    assert client.patch(url, json={"text": "稍后改过"}).is_success
+    assert client.post(url + "/repartition", json=payload).status_code == 409
